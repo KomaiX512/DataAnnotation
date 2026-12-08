@@ -15,7 +15,10 @@ Status as of 2026-12-08. "Done" means implemented **and** exercised by an automa
 | Reference-miner relabel (3 variants) | `mrv_engine/relabel/` | Done (GPU) |
 | Evidence packs (Merkle root, supersedes chain, rerun) | `service/evidence.py`, `service/rerun.py` | Done; unsigned, not on-chain |
 | Dashboard: Google sign-in, project wizard, AOI editor, status, results, gallery, compare | `data-annotation-web/src/components/developer/` | Done |
-| Google Maps terrain | `AoiMap.tsx` | Code done; uses the project's Firebase browser key. **Blocked on enabling "Maps JavaScript API" in Google Cloud project `canopymrv`** (Google returns ApiNotActivatedMapError). Until then OpenTopoMap terrain is shown with a visible notice |
+| Google Maps terrain + area picker | `AreaPicker.tsx`, `AoiMap.tsx` | Done: click to drop an area, drag corners, "Run MRV for this area?" popup with imagery options. Key from `GOOGLE_CLOUD_PROJECT_API` (browser key; Gemini rejects it) |
+| Earth Engine acquisition (0.08-0.6 m orthophotos) | `mrv_engine/imagery/` | Code + fake-EE tests done. **Blocked: the service account lacks Earth Engine permission** (`earthengine.computations.create` denied on `gen-lang-client-0856496110`) |
+| Resolution gate | `research/resolution_sensitivity.py` | Measured: IoU 0.83 @0.1 m, 0.77 @0.3 m, 0.69 @0.6 m, 0.58 @1 m, 0.00 @3 m and 10 m. Only sources <= 0.6 m go to miners |
+| Canopy-height check (fidelity without a reference) | `science/measure.py::_chm_agreement` | Spearman 0.52 vs expert IoU (n=275); ranks chips for review, does not accept or reject |
 | Contract agent (Gemini, read-only catalog tools, server-validated proposal, live thinking thread) | `mrv_engine/agent/`, `AgentThread.tsx`, `ContractComposer.tsx`, `ProposalReview.tsx` | Done; tested with scripted and real Gemini |
 | Developer confirmation step (edit area/scope before anything runs) | `POST /v1/jobs/{id}/confirm` | Done (compare-and-set; one of 8 racing confirms wins) |
 | R2 staging of contract imagery for miners | `mrv_engine/subnet/staging.py` | Done; verified on the real `subnet` bucket (self-test objects removed) |
@@ -31,7 +34,7 @@ scripts/start_mrv_service.sh               # API on 127.0.0.1:8765 (Firebase aut
 cd ~/data-annotation-web && npm run dev    # dashboard proxies /api/mrv -> :8765
 ```
 
-Tests: `.venv-mrv/bin/python -m pytest tests/mrv -q -p no:cacheprovider -c /dev/null` (50 pass, plus 4 S3 tests that run when `MRV_TEST_S3_*` is set; `MRV_LIVE_GEMINI=1` adds a real-Gemini prompt-injection test).
+Tests: `.venv-mrv/bin/python -m pytest tests/mrv -q -p no:cacheprovider -c /dev/null` (56 pass, plus 4 S3 tests that run when `MRV_TEST_S3_*` is set; `MRV_LIVE_GEMINI=1` adds a real-Gemini prompt-injection test).
 
 ## Production layout
 
