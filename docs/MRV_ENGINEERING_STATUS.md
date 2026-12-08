@@ -75,6 +75,36 @@ Contact sheets of 8 chips at IoU quantiles (0 to 1) comparing SN498 labels to th
 - Large single crowns are labelled `group_of_trees`: `template/miner/backends/segformer.py:209` uses a fixed
   3500-pixel cutoff, which is 35 m² at 0.10 m GSD and only 9 m² at 0.05 m. Individual-tree counts are therefore unreliable.
 - Closed forest returns a few huge polygons with straight seam cuts, so there is no per-tree delineation.
+  (Fixed in c39c137: closed canopy is split along brightness, so crowns are brightness segments, not verified stems.)
+
+## Leaf-off and leaf-out canopy (fixed 2026-12-08)
+
+Measured against the Meta/WRI 1 m canopy height model (trees >= 5 m, cover IoU on the CHM grid). The benchmark is
+13 NAIP chips (Great Smoky Mountains, flown 2023-05-04 during leaf-out) and 9 SWISSIMAGE chips (leafless winter
+broadleaf). Precision is guarded by mask IoU against expert TCD masks on 24 catalog drone chips.
+
+| | catalog expert IoU | NAIP CHM IoU | Swiss CHM IoU | Swiss audit acceptable |
+|---|---|---|---|---|
+| before (as the live GPU miners really ran) | 0.743 | 0.653 | 0.917 | 3/9 |
+| after | 0.818 | 0.692 | 0.940 | 9/9 |
+
+Causes and fixes (`template/miner/backends/segformer.py`):
+1. **1536 px inference never ran on GPU.** It needs ~3.9 GiB, above the 0.18 GPU share, so every image fell back to
+   1024 px (`out of memory` was logged 78-96 times per miner log). The model now runs in fp16 (~2 GiB; argmax agrees
+   with fp32 on >99.97% of pixels).
+2. **Bare crowns are labelled as ground at the fine scale.** Where the image is not green (excess-green index
+   < 0.06, Woebbecke et al. 1995), the tree probability is averaged with 1024 and 768 px passes. These have more
+   context per receptive field and recognise leafless crowns. Green canopy keeps the 1536 px pass alone: averaging
+   everywhere cost 0.02-0.07 IoU on the sharp drone catalog.
+3. **Ragged segments were dropped silently.** Outlines pinched at one pixel self-intersect, and the protocol
+   rejected them. Pieces are now opened by 3x3 before tracing, and coarser outlines are retried before giving up.
+4. **Brightness-watershed slivers along image seams** (5 px strips) failed the box-gaming audit. Pieces thinner
+   than ~0.7 m are merged into their neighbour.
+5. **Protocol limit of 512 objects per image.** Dense canopy is re-split more coarsely instead of truncated.
+
+Still weak: on the leaf-out NAIP chip a75a7c68, labels cover 0.80 against 0.53 of trees >= 5 m. This is
+low regrowth labelled as tree, and CHM IoU there fell from 0.69 to 0.63. The CHM benchmark mostly measures
+recall on near-closed forest, so the expert catalog is the precision check.
 
 ## Defects found in the existing system (not fixed: they need owner decisions)
 

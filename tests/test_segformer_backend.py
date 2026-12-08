@@ -45,3 +45,50 @@ def test_segformer_backend_inference(tmp_path):
         assert len(a.polygon) >= 4
         assert a.area > 0
         assert a.weight > 0
+
+
+def _backend():
+    from template.miner.backends.segformer import SegFormerBackend
+    return SegFormerBackend(SimpleNamespace(miner=SimpleNamespace(segformer_device="cpu")))
+
+
+def test_leaf_off_weight_is_high_on_bare_crowns_and_zero_on_foliage():
+    import numpy as np
+    from template.miner.backends.segformer import SegFormerBackend
+    bare = np.full((64, 64, 3), (120, 108, 98), np.uint8)    # grey-brown branch lattice (winter broadleaf)
+    leafy = np.full((64, 64, 3), (60, 110, 45), np.uint8)    # green crown
+    assert SegFormerBackend.leaf_off_weight(bare).min() > 0.9
+    assert SegFormerBackend.leaf_off_weight(leafy).max() == 0.0
+
+
+def test_ragged_closed_canopy_piece_is_not_dropped():
+    """A pinched, ragged canopy segment used to fail the protocol's simple-polygon check and vanish."""
+    import numpy as np
+    import cv2
+    m = np.zeros((600, 600), np.uint8)
+    cv2.circle(m, (200, 300), 150, 1, -1)
+    cv2.circle(m, (451, 300), 100, 1, -1)       # touches the first blob at one pixel: a pinch
+    rng = np.random.default_rng(0)
+    m[rng.random(m.shape) < 0.02] = 0           # ragged texture
+    gray = cv2.GaussianBlur(rng.random(m.shape).astype(np.float32), (0, 0), 6)
+    out = _backend()._delineate(m, float(m.size), gray)
+    covered = np.zeros_like(m)
+    for a in out:
+        cv2.fillPoly(covered, [np.round(np.array(a.polygon)).astype(np.int32)], 1)
+    assert (covered & m).sum() / m.sum() > 0.9
+    assert audit_annotation_geometry(out).is_acceptable
+
+
+def test_dense_canopy_stays_within_the_object_limit_without_dropping_cover():
+    import numpy as np
+    import cv2
+    m = np.ones((2048, 2048), np.uint8)
+    yy, xx = np.mgrid[0:2048, 0:2048].astype(np.float32)
+    gray = (np.sin(xx / 6.0) * np.sin(yy / 6.0)).astype(np.float32)   # crown tops every ~3.8 m
+    b = _backend()
+    out = b._delineate(m, float(m.size), gray)
+    assert 0 < len(out) <= b.MAX_OBJECTS
+    covered = np.zeros_like(m)
+    for a in out:
+        cv2.fillPoly(covered, [np.round(np.array(a.polygon)).astype(np.int32)], 1)
+    assert covered.mean() > 0.95

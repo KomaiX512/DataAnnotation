@@ -17,6 +17,7 @@ import torch
 from PIL import Image
 from skimage.feature import peak_local_max
 from skimage.segmentation import watershed
+from scipy import ndimage as ndi
 from transformers import AutoImageProcessor, SegformerForSemanticSegmentation
 import bittensor as bt
 
@@ -77,7 +78,7 @@ class SegFormerBackend(BaseModelBackend):
         bt.logging.info(
             f"SegFormerBackend: loading model from {self.model_path} onto {self.device}..."
         )
-        if self.device == "cuda":
+        if self.device.startswith("cuda"):
             try:
                 torch.cuda.set_per_process_memory_fraction(0.18, 0)
             except Exception:
@@ -86,6 +87,10 @@ class SegFormerBackend(BaseModelBackend):
         self._model = SegformerForSemanticSegmentation.from_pretrained(
             str(self.model_path)
         ).to(self.device).eval()
+        if self.device.startswith("cuda"):
+            # fp16 weights: 1536 px inference peaks at ~2 GiB instead of ~3.9 GiB, which overflowed the 0.18 GPU
+            # share and silently pushed every image down to 1024 px. Argmax agrees with fp32 on >99.97% of pixels.
+            self._model = self._model.half()
 
     def train(
         self,
@@ -107,39 +112,83 @@ class SegFormerBackend(BaseModelBackend):
     CROWN_MIN_DIST_PX = 30   # 3 m at the 0.1 m chip grid: smallest crown spacing we split
     BRIGHT_SIGMA_PX = 6.0
 
+    MAX_VERTICES = 256        # protocol limit per polygon
+    MAX_OBJECTS = 512         # protocol limit per image
+    SLIVER_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    PINCH_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+
+    @staticmethod
+    def _approx(cnt, eps: float) -> List[List[float]]:
+        return _clean_and_dedup_poly([[round(float(p[0][0]), 1), round(float(p[0][1]), 1)]
+                                      for p in cv2.approxPolyDP(cnt, eps, True)])
+
     def _item(self, cnt, area: float, img_area: float, hclass: str, allow_smoothing: bool):
         bx, by, bw, bh = cv2.boundingRect(cnt)
         if bw < 4 or bh < 4:
             return None
         peri = cv2.arcLength(cnt, True)
-        eps = 0.002 * peri if area > 5000 else 0.003 * peri
-        approx = cv2.approxPolyDP(cnt, eps, True)
-        cleaned = _clean_and_dedup_poly([[round(float(p[0][0]), 1), round(float(p[0][1]), 1)] for p in approx])
-        if not allow_smoothing and len(cleaned) <= 8:
-            # segment of a closed canopy: keep the true outline rather than an over-simplified box-like one
-            cleaned = _clean_and_dedup_poly([[round(float(p[0][0]), 1), round(float(p[0][1]), 1)]
-                                             for p in cv2.approxPolyDP(cnt, 0.5, True)])
+        eps0 = 0.002 * peri if area > 5000 else 0.003 * peri
         x1, y1, x2, y2 = float(bx), float(by), float(bx + bw), float(by + bh)
         bbox = [x1, y1, x2, y2]
+        cleaned = self._approx(cnt, eps0)
         if allow_smoothing and (len(cleaned) < 5 or is_crude_box(cleaned, bbox) or is_spiky_polygon(cleaned)):
             # small isolated crown with a blocky contour: an inscribed organic ellipse is closer to a crown
             cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
             rx, ry = max(2.0, float(bw) / 2.1), max(2.0, float(bh) / 2.1)
             angles = [i * 2.0 * math.pi / 12.0 for i in range(12)]
-            cleaned = [[round(cx + rx * math.cos(a) * (0.96 + 0.04 * math.sin(2.0 * a)), 1),
-                        round(cy + ry * math.sin(a) * (0.96 + 0.04 * math.cos(2.0 * a)), 1)] for a in angles]
-        cleaned = [[max(x1, min(x2, p[0])), max(y1, min(y2, p[1]))] for p in cleaned]
-        if len(cleaned) < 4:
-            return None
-        try:
-            return PerImageAnnotationItem(
-                hazard_class=hclass, bounding_box=bbox, polygon=cleaned, area=float(area),
-                weight=round((float(area) / img_area) * CARBON_WEIGHT_MULTIPLIERS.get(hclass, 1.0), 6),
-                confidence=0.95)
-        except Exception:
-            return None
+            candidates = [[[round(cx + rx * math.cos(a) * (0.96 + 0.04 * math.sin(2.0 * a)), 1),
+                            round(cy + ry * math.sin(a) * (0.96 + 0.04 * math.cos(2.0 * a)), 1)] for a in angles]]
+        else:
+            # segment of a closed canopy: keep the true outline. A ragged outline can self-intersect after
+            # simplification or exceed the vertex limit, and the protocol then rejects it - which used to drop the
+            # crown silently. Try progressively coarser outlines until one is a valid simple polygon.
+            candidates = [cleaned] if (allow_smoothing or len(cleaned) > 8) else []
+            candidates += [self._approx(cnt, e) for e in (0.5, 1.0, 1.5, 2.5, 4.0, 0.006 * peri, 0.012 * peri)]
+        for poly in candidates:
+            poly = [[max(x1, min(x2, p[0])), max(y1, min(y2, p[1]))] for p in poly]
+            if len(poly) < 4 or len(poly) > self.MAX_VERTICES:
+                continue
+            if not allow_smoothing and is_crude_box(poly, bbox):
+                continue
+            try:
+                return PerImageAnnotationItem(
+                    hazard_class=hclass, bounding_box=bbox, polygon=poly, area=float(area),
+                    weight=round((float(area) / img_area) * CARBON_WEIGHT_MULTIPLIERS.get(hclass, 1.0), 6),
+                    confidence=0.95)
+            except Exception:
+                continue
+        return None
+
+    def _absorb_slivers(self, seg: np.ndarray) -> np.ndarray:
+        """Merge watershed pieces thinner than ~0.7 m into their neighbour. Brightness watershed cuts thin strips
+        along image seams and shadow lines; those are not crowns and read as box-like slivers to validators."""
+        for k, sl in enumerate(ndi.find_objects(seg), start=1):
+            if sl is None:
+                continue
+            y0, x0 = max(0, sl[0].start - 2), max(0, sl[1].start - 2)
+            win = seg[y0:sl[0].stop + 2, x0:sl[1].stop + 2]
+            pk = (win == k).astype(np.uint8)
+            n = int(pk.sum())
+            if n == 0 or cv2.morphologyEx(pk, cv2.MORPH_OPEN, self.SLIVER_KERNEL).sum() >= 0.3 * n:
+                continue
+            ring = (cv2.dilate(pk, self.PINCH_KERNEL) > 0) & (pk == 0) & (win > 0)
+            if ring.any():
+                win[pk > 0] = np.bincount(win[ring]).argmax()
+        return seg
 
     def _delineate(self, mask: np.ndarray, img_area: float, gray: Optional[np.ndarray] = None) -> List[PerImageAnnotationItem]:
+        """Canopy mask -> crown / crown-cluster polygons, within the protocol's per-image object limit. A dense
+        closed canopy can segment into more crowns than the limit: split more coarsely rather than drop canopy."""
+        out: List[PerImageAnnotationItem] = []
+        for min_dist in (self.CROWN_MIN_DIST_PX, 40, 55, 75, 100):
+            out = self._delineate_once(mask, img_area, gray, min_dist)
+            if len(out) <= self.MAX_OBJECTS:
+                return out
+        # last resort: keep the largest objects (cover is dominated by them) rather than failing the image
+        return sorted(out, key=lambda a: a.area or 0.0, reverse=True)[:self.MAX_OBJECTS]
+
+    def _delineate_once(self, mask: np.ndarray, img_area: float, gray: Optional[np.ndarray],
+                        crown_min_dist: int) -> List[PerImageAnnotationItem]:
         """Canopy mask -> crown / crown-cluster polygons. Never returns nothing when canopy was detected."""
         h, w = mask.shape
         # pad with background so the image edge counts as a boundary (an all-canopy mask otherwise has no
@@ -172,14 +221,17 @@ class SegFormerBackend(BaseModelBackend):
             big = (xs.max() - xs.min() >= T) or (ys.max() - ys.min() >= T)
             pieces = [lbl_mask]
             if big and gray is not None:
-                tops = peak_local_max(gray, min_distance=self.CROWN_MIN_DIST_PX, labels=lbl_mask, exclude_border=False)
+                tops = peak_local_max(gray, min_distance=crown_min_dist, labels=lbl_mask, exclude_border=False)
                 if len(tops) > 1:
                     mk = np.zeros(mask.shape, dtype=np.int32)
                     for i, (r, c) in enumerate(tops):
                         mk[r, c] = i + 1
-                    seg = watershed(-gray, mk, mask=lbl_mask.astype(bool))
+                    seg = self._absorb_slivers(watershed(-gray, mk, mask=lbl_mask.astype(bool)).astype(np.int32))
                     pieces = [(seg == k).astype(np.uint8) for k in range(1, len(tops) + 1)]
             for sub in pieces:
+                if big:
+                    # cut one-pixel bridges: an outline pinched at a single pixel self-intersects
+                    sub = cv2.morphologyEx(sub, cv2.MORPH_OPEN, self.PINCH_KERNEL)
                 cnts, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 for cnt in cnts:
                     a = float(cv2.contourArea(cnt))
@@ -190,6 +242,64 @@ class SegFormerBackend(BaseModelBackend):
                     if it is not None:
                         out.append(it)
         return out
+
+    # Leaf-off canopy. Bare broadleaf crowns (winter, or spring before leaf-out) are a grey-brown lattice of branches
+    # with no foliage texture, and at the fine input size the model labels many of them as ground. With more
+    # context per receptive field (coarser input) it recognises them. So where the image is not green - excess-green
+    # index ExG = 2g - r - b of chromatic coordinates (Woebbecke et al. 1995) below LEAF_OFF_EXG - the tree
+    # probability is averaged with coarser passes. Green (leaf-on) canopy keeps the fine pass alone, which is more
+    # accurate on sharp drone imagery (see docs/MRV_ENGINEERING_STATUS.md for the measurements).
+    LEAF_OFF_EXG = 0.06
+    LEAF_OFF_RAMP = 0.06
+    LEAF_OFF_MIN_FRACTION = 0.02
+    LEAF_OFF_SCALES = (1024, 768)
+    FALLBACK_SCALES = (1024, 768)
+
+    def _pass(self, pil_img: Image.Image, res: int, h: int, w: int) -> np.ndarray:
+        inputs = self._processor(images=pil_img.resize((res, res), Image.BILINEAR), return_tensors="pt")
+        px = inputs["pixel_values"].to(self.device, dtype=next(self._model.parameters()).dtype)
+        with torch.no_grad():
+            logits = self._model(pixel_values=px).logits.float()
+            # interpolate class scores to full size: smooth crown edges instead of nearest-upscaled blocks
+            return torch.nn.functional.interpolate(logits.softmax(dim=1), size=(h, w), mode="bilinear",
+                                                   align_corners=False)[0, 1].cpu().numpy()
+
+    def _safe_pass(self, pil_img, res, h, w, image_id) -> Optional[np.ndarray]:
+        try:
+            return self._pass(pil_img, res, h, w)
+        except torch.OutOfMemoryError:
+            bt.logging.warning(f"SegFormerBackend: GPU out of memory at {res}px on {image_id}")
+            return None
+        finally:
+            if self.device.startswith("cuda"):
+                torch.cuda.empty_cache()
+
+    @classmethod
+    def leaf_off_weight(cls, rgb: np.ndarray) -> np.ndarray:
+        f = rgb.astype(np.float32) + 1.0
+        exg = (2.0 * f[..., 1] - f[..., 0] - f[..., 2]) / f.sum(axis=2)
+        exg = cv2.GaussianBlur(exg, (0, 0), 8.0)
+        return np.clip((cls.LEAF_OFF_EXG - exg) / cls.LEAF_OFF_RAMP, 0.0, 1.0)
+
+    def _tree_probability(self, pil_img: Image.Image, h: int, w: int, image_id: str) -> np.ndarray:
+        p = self._safe_pass(pil_img, self.infer_res, h, w, image_id)
+        if p is None:
+            # retry smaller rather than reporting an empty (= "no trees") annotation
+            for res in self.FALLBACK_SCALES:
+                p = self._safe_pass(pil_img, res, h, w, image_id)
+                if p is not None:
+                    return p
+            raise RuntimeError("GPU out of memory at every inference size")
+        wgt = self.leaf_off_weight(np.asarray(pil_img))
+        if float(wgt.mean()) < self.LEAF_OFF_MIN_FRACTION:
+            return p
+        ctx, n = p.copy(), 1
+        for res in self.LEAF_OFF_SCALES:
+            q = self._safe_pass(pil_img, res, h, w, image_id)
+            if q is not None:
+                ctx += q
+                n += 1
+        return p + wgt * (ctx / n - p)
 
     def infer(
         self,
@@ -209,35 +319,9 @@ class SegFormerBackend(BaseModelBackend):
                 w, h = pil_img.size
                 img_area = float(max(1, w * h))
 
-                # SegFormer inference at high resolution; on GPU memory exhaustion retry smaller rather than
-                # reporting an empty (= "no trees") annotation
-                pred_mask = None
-                for res in (self.infer_res, 1024, 768):
-                    try:
-                        inputs = self._processor(images=pil_img.resize((res, res), Image.BILINEAR),
-                                                 return_tensors="pt").to(self.device)
-                        with torch.no_grad():
-                            out = self._model(**inputs)
-                            # interpolate class scores to full size before the argmax: smooth crown edges instead of
-                            # nearest-upscaled blocks from the 1/4-resolution SegFormer output
-                            logits = torch.nn.functional.interpolate(out.logits, size=(h, w), mode="bilinear",
-                                                                     align_corners=False)
-                            pred_mask = logits.argmax(dim=1)[0].cpu().numpy().astype(np.uint8)
-                            del logits
-                        del out, inputs
-                        break
-                    except torch.OutOfMemoryError:
-                        bt.logging.warning(f"SegFormerBackend: GPU out of memory at {res}px on {img_item.image_id}; retrying smaller")
-                    finally:
-                        if self.device == "cuda":
-                            torch.cuda.empty_cache()
-                if pred_mask is None:
-                    raise RuntimeError("GPU out of memory at every inference size")
-
-                if pred_mask.shape != (h, w):
-                    mask = cv2.resize(pred_mask, (w, h), interpolation=cv2.INTER_NEAREST)
-                else:
-                    mask = pred_mask
+                tree_p = self._tree_probability(pil_img, h, w, img_item.image_id)
+                mask = (tree_p >= 0.5).astype(np.uint8)
+                del tree_p
 
                 if mask.sum() == 0:
                     results_map[img_item.image_id] = []
