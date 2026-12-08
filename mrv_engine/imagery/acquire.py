@@ -139,7 +139,7 @@ class EarthEngineProvider:
     def fetch(self, source: dict, cell: Cell) -> tuple[np.ndarray, list[str]]:
         self._init()
         import ee
-        rect = ee.Geometry.Rectangle([cell.x0, cell.y0, cell.x0 + CHIP_M, cell.y0 + CHIP_M], ee.Projection(cell.crs), False, False)
+        rect = ee.Geometry.Rectangle([cell.x0, cell.y0, cell.x0 + CHIP_M, cell.y0 + CHIP_M], ee.Projection(cell.crs), False, True)  # planar rectangles must be even/odd
         if source["kind"] == "image":
             img = ee.Image(source["id"])
             dates = ee.List([img.get("system:time_start")])
