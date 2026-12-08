@@ -43,6 +43,9 @@ from mrv_engine.service.store import Store  # noqa: E402
 from mrv_engine.agent.contract_agent import AgentError, CatalogTools, agent_config_from_env, run_contract_agent  # noqa: E402
 from mrv_engine.subnet.live import miner_record, run_dispatch_worker, select_by_agreement  # noqa: E402
 from mrv_engine.subnet.staging import r2_config_from_env, stage_chips  # noqa: E402
+from mrv_engine.imagery.acquire import Acquirer, ImageryError, Registry, provider_from_env, sources_for  # noqa: E402
+from mrv_engine.imagery.sources import SOURCE_BY_ID  # noqa: E402
+from mrv_engine.height.meta_chm import fetch_chm_window  # noqa: E402
 
 log = logging.getLogger("canopy.runner")
 GEOD = Geod(ellps="WGS84")
@@ -92,6 +95,19 @@ class Context:
         self.chip_index = [(f["chip_ref"], Polygon(f["footprint"]), f["area_ha"], s["site_id"])
                            for s in self.catalog["sites"] for f in s["chips"]]
         self.calibration_sha256 = sha256_file(self.private / "calibration.json")
+        # Chips acquired from Earth Engine for earlier contracts (same content-addressed store; reused by later ones).
+        self.acquired_chips_dir = self.private / "chips"  # same content-addressed store as the catalog
+        self.acquired = Registry(self.private / "acquired/registry.json")
+        for ref, rec in self.acquired.chips.items():
+            self.register_acquired(ref, rec)
+
+    def register_acquired(self, ref: str, rec: dict) -> None:
+        sha = rec["content_sha256"]
+        path = self.acquired_chips_dir / f"{sha}.jpg"
+        if path.exists():
+            self.georef[sha] = rec
+            self.ref_to_sha[ref] = sha
+            self.chip_paths[sha] = path
 
 
 def geodesic_ha(poly: Polygon) -> float:
@@ -138,10 +154,12 @@ class Runner:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._planner: Optional[threading.Thread] = None
-        self.tools = CatalogTools(ctx.catalog, MAX_AOI_HA, geodesic_ha)
+        self.imagery = provider_from_env()  # Earth Engine (None when not configured); replaceable in tests
+        self.tools = CatalogTools(ctx.catalog, MAX_AOI_HA, geodesic_ha, imagery=lambda poly: sources_for(self.imagery, poly))
         self.agent_runner = run_contract_agent
         self.stager = stage_chips  # replaceable in tests
-        self.dispatcher = run_dispatch_worker  # replaceable in tests  # replaceable in tests
+        self.dispatcher = run_dispatch_worker  # replaceable in tests
+        self.chm_fetcher = fetch_chm_window  # replaceable in tests
 
     # ---------------------------------------------------------------- loop
     def start(self) -> None:
@@ -195,6 +213,12 @@ class Runner:
             self._ev(jid, "error", "Contract agent failed", {"error": str(exc)})
             self.store.set_job(jid, state="failed", stages=_stage(st, "agent", "failed", {"error": str(exc)}), error=str(exc))
             return
+        if res.proposal is None:
+            msg = "No imagery fine enough for SN498 crown labelling covers this area. " + (res.no_imagery or "")
+            _stage(st, "agent", "done", {"model": res.model, "turns": res.turns, "outcome": "no_suitable_imagery",
+                                         "seconds": round(time.time() - t0, 1)})
+            self.store.set_job(jid, state="insufficient_evidence", stages=st, error=msg.strip())
+            return
         spec = {**spec, "proposal": res.proposal, "agent": {"model": res.model, "turns": res.turns, "usage": res.usage,
                                                             "seconds": round(time.time() - t0, 1)}}
         _stage(st, "agent", "done", {"model": res.model, "turns": res.turns, "sites": res.proposal["site_ids"],
@@ -223,9 +247,70 @@ class Runner:
                                error="Unsupported request: " + "; ".join(missing))
             return
 
-        # -- coverage
-        self.store.set_job(jid, stages=_stage(st, "coverage", "running"))
         aoi = validate_aoi(spec["aoi"])
+        if (spec.get("imagery") or {}).get("mode") == "acquire":
+            if not self._acquire(jid, st, aoi, spec):
+                return
+        elif not self._catalog_coverage(jid, st, aoi):
+            return
+
+        # -- staging + subnet labels
+        if spec.get("subnet_mode", "recorded") == "live":
+            if not self._live_subnet(jid, st):
+                return
+        elif not self._recorded_subnet(jid, st):
+            return
+        self._finish(jid, st)
+
+    def _acquire(self, jid: str, st: list, aoi: Polygon, spec: dict) -> bool:
+        """Fetch high-resolution chips for the AOI from Earth Engine, then their canopy-height windows."""
+        im = spec["imagery"]
+        src = SOURCE_BY_ID[im["source_id"]]
+        self.store.set_job(jid, stages=_stage(st, "acquisition", "running", {"source": src["id"], "native_gsd_m": src["gsd_m"]}))
+        self._ev(jid, "stage", f"Acquiring {src['label']} imagery ({src['gsd_m']} m) from Google Earth Engine", {"source": src["id"]})
+        if self.imagery is None:
+            return self._fail(jid, st, "acquisition", "Earth Engine is not configured on the MRV service.")
+        acq = Acquirer(self.imagery, self.ctx.acquired_chips_dir, self.ctx.acquired)
+        try:
+            res = acq.acquire(aoi, src["id"], im.get("ecoregion") or {}, lambda k, t, b=None: self._ev(jid, k, t, b))
+        except ImageryError as exc:
+            return self._fail(jid, st, "acquisition", str(exc), state="insufficient_evidence")
+        heights = 0
+        for ref, rec, _ in res["chips"]:
+            self.ctx.register_acquired(ref, rec)
+            out = self.ctx.private / "chm" / f"{rec['content_sha256']}.tif"
+            if not out.exists():
+                try:
+                    h = self.chm_fetcher(rec, self.ctx.private / "chm")
+                except Exception as exc:  # recorded per chip; the chip is measured without heights
+                    h = {"status": "error", "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
+                self._ev(jid, "acquire", f"Canopy height window for {ref}: {h.get('status')}"
+                         + (f", p95 {h['p95_m']:.1f} m" if h.get("p95_m") is not None else ""), {"chip_ref": ref, **h})
+            heights += out.exists()
+        for ref, rec, frac in res["chips"]:
+            self.store.add_job_chip(jid, ref, rec["content_sha256"], frac)
+        aoi_ha = geodesic_ha(aoi)
+        detail = {"source": src["id"], "source_label": src["label"], "native_gsd_m": src["gsd_m"], "served_gsd_m": 0.1,
+                  "chips": len(res["chips"]), "reused_from_cache": res["reused"], "skipped_empty": len(res["skipped"]),
+                  "downloaded_mb": round(res["fetched_bytes"] / 1e6, 2), "with_canopy_height": heights,
+                  "license": src["license"], "attribution": src["attribution"]}
+        self.store.set_job(jid, stages=_stage(st, "acquisition", "done", detail))
+        _stage(st, "coverage", "done", {"chips": len(res["chips"]), "aoi_ha": round(aoi_ha, 2), "source": src["id"]})
+        self.store.set_job(jid, stages=st)
+        self._ev(jid, "stage", f"Imagery ready: {len(res['chips'])} chips ({res['reused']} reused, "
+                               f"{res['fetched_bytes'] / 1e6:.1f} MB downloaded)", detail)
+        return True
+
+    def _fail(self, jid: str, st: list, stage: str, msg: str, state: str = "failed") -> bool:
+        self._ev(jid, "error", msg, None)
+        self.store.set_job(jid, state=state, stages=_stage(st, stage, "failed" if state == "failed" else "insufficient", {"error": msg}),
+                           error=msg)
+        return False
+
+    def _catalog_coverage(self, jid: str, st: list, aoi: Polygon) -> bool:
+        if any(s["key"] == "acquisition" for s in st):
+            _stage(st, "acquisition", "skipped", {"reason": "Imagery comes from the Canopy UAV catalog."})
+        self.store.set_job(jid, stages=_stage(st, "coverage", "running"))
         hits = []
         for ref, fp, area_ha, site in self.ctx.chip_index:
             if not fp.intersects(aoi):
@@ -239,11 +324,11 @@ class Runner:
             _stage(st, "coverage", "insufficient", {"chips": 0, "reason": "No imagery in the Canopy catalog intersects this AOI."})
             self.store.set_job(jid, state="insufficient_evidence", stages=st,
                                error="No imagery available for this area. Missing imagery is not evidence of absence.")
-            return
+            return False
         if len(hits) > MAX_CHIPS_PER_JOB:
             _stage(st, "coverage", "failed", {"chips": len(hits), "limit": MAX_CHIPS_PER_JOB})
             self.store.set_job(jid, state="failed", stages=st, error=f"AOI covers {len(hits)} chips; limit is {MAX_CHIPS_PER_JOB}.")
-            return
+            return False
         for ref, frac, _ in hits:
             self.store.add_job_chip(jid, ref, self.ctx.ref_to_sha[ref], round(frac, 4))
         covered = sum(geodesic_ha(fp.intersection(aoi)) for r, fp, _, _ in self.ctx.chip_index if r in {h[0] for h in hits})
@@ -252,20 +337,15 @@ class Runner:
             "imagery_coverage_percent": round(100 * covered / geodesic_ha(aoi), 1),
             "sites": sorted({h[2] for h in hits})}))
         self._ev(jid, "stage", f"Coverage: {len(hits)} imagery chips intersect the area", {"chips": len(hits), "sites": sorted({h[2] for h in hits})})
+        return True
 
-        # -- staging + subnet labels
-        if spec.get("subnet_mode", "recorded") == "live":
-            if not self._live_subnet(jid, st):
-                return
-        elif not self._recorded_subnet(jid, st):
-            return
-
+    def _finish(self, jid: str, st: list) -> None:
         # -- validation + measurement (per accepted version)
         self.store.set_job(jid, stages=_stage(st, "validation", "running"))
         self.store.set_job(jid, stages=_stage(st, "measurement", "running"))
         for v in self.store.versions(jid):
             self.measure_version(jid, v)
-        self._ev(jid, "stage", "Validating against the independent reference and measuring", None)
+        self._ev(jid, "stage", "Validating labels (expert reference where it exists, canopy height model everywhere) and measuring", None)
         summary = self.build_revision(jid, "initial evidence pack")
         self._ev(jid, "stage", f"Evidence pack revision {summary['revision']} written", {"merkle_root": summary["merkle_root"]})
         _stage(st, "validation", "done", summary["validation"])
@@ -452,8 +532,18 @@ class Runner:
         ious = [r["confidence"]["reference_agreement"]["cover_iou"] for r in results.values()
                 if r["confidence"]["reference_agreement"].get("available")]
         single = sum(1 for v in accepted.values() if v["provenance"].get("single_miner_fallback"))
+        chm_ious = [r["confidence"].get("canopy_height_agreement", {}).get("cover_iou") for r in results.values()]
+        chm_ious = [x for x in chm_ious if x is not None]
         validation = {
-            "reference": "Restor OAM-TCD expert labels (independent of SN498; not field data)",
+            "reference": "Restor OAM-TCD expert labels (independent of SN498; not field data)" if ious else
+                         "No expert reference exists for this imagery; only the canopy height check below applies",
+            "canopy_height_agreement": {
+                "chips": len(chm_ious), "cover_iou_mean": round(float(np.mean(chm_ious)), 4) if chm_ious else None,
+                "cover_iou_min": round(float(np.min(chm_ious)), 4) if chm_ious else None,
+                "reference": "Meta/WRI 1 m canopy height >= 5 m (independent sensor and model; not ground truth)",
+                "what_it_predicts": "Spearman 0.52 with expert-reference IoU on 275 catalog chips; chips below 0.2 contain "
+                                    "93% of the poorly labelled chips but only 21% of flagged chips are poor. Use it to rank "
+                                    "chips for review, not to accept or reject them."},
             "chips_with_reference": len(ious),
             "cover_iou_mean": round(float(np.mean(ious)), 4) if ious else None,
             "cover_iou_min": round(float(np.min(ious)), 4) if ious else None,

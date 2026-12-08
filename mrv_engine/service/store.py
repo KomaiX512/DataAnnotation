@@ -55,6 +55,7 @@ CONTRACT_STAGES = [
     ("submitted", "Contract submitted"),
     ("agent", "Contract agent planning"),
     ("confirmation", "Developer confirms area and scope"),
+    ("acquisition", "High-resolution imagery acquisition"),
     ("coverage", "Imagery coverage check"),
     ("staging", "Imagery staged to subnet storage"),
     ("subnet", "SN498 crown labelling"),

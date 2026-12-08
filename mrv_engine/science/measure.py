@@ -177,6 +177,34 @@ def _chm_heights(objs_src: list[tuple[dict, Any]], chm_path: Path, src_crs: str)
     return heights, {"treetops": treetops, **meta}
 
 
+
+def _chm_agreement(srcs: list, region_src, chm_path: Optional[Path], src_crs: str, min_height_m: float = 5.0) -> dict:
+    """Independent check usable anywhere: crown cover vs the Meta/WRI 1 m canopy height model (trees >= 5 m).
+
+    Different sensor (satellite) and model (lidar-trained) from the miners, so agreement is evidence the
+    labels are not hallucinated. It is NOT ground truth: CHM epoch differs from the imagery date, it misses
+    trees < 5 m and has ~2.8 m height MAE. Compared on the CHM grid inside the measured region.
+    """
+    if not chm_path or not Path(chm_path).exists():
+        return {"available": False, "reason": "no canopy height window for this chip"}
+    with rasterio.open(chm_path) as ds:
+        chm = ds.read(1)
+        tf = Transformer.from_crs(src_crs, ds.crs, always_xy=True).transform
+        reg = rasterize([(shp_transform(tf, region_src), 1)], out_shape=chm.shape, transform=ds.transform, fill=0).astype(bool)
+        valid = reg & (chm != CHM_NODATA)
+        if valid.sum() < 100:
+            return {"available": False, "reason": "canopy height model has no valid pixels over this chip"}
+        lab = rasterize([(shp_transform(tf, g), 1) for g in srcs], out_shape=chm.shape, transform=ds.transform,
+                        fill=0).astype(bool) if srcs else np.zeros(chm.shape, bool)
+        tall = chm >= min_height_m
+        a, b = lab & valid, tall & valid
+        u = (a | b).sum()
+        return {"available": True, "cover_iou": round(float((a & b).sum() / u), 4) if u else None,
+                "label_cover": round(float(a.sum() / valid.sum()), 4), "chm_cover": round(float(b.sum() / valid.sum()), 4),
+                "min_height_m": min_height_m, "chm_pixel_m": float(ds.res[0]),
+                "reference": "Meta/WRI 1 m canopy height (Tolan et al. 2024); independent of SN498, not ground truth"}
+
+
 def measure_chip(inp: ChipInputs, crown_area_log_sd: float, seed: int = 0,
                  shocks: Optional[SharedShocks] = None, return_draws: bool = False) -> dict:
     georef, record = inp.georef, inp.record
@@ -233,6 +261,7 @@ def measure_chip(inp: ChipInputs, crown_area_log_sd: float, seed: int = 0,
             "aggregation_method": record.get("aggregation_method"),
         },
         "reference_agreement": _reference_agreement(all_objs, georef, inp.reference, inp.reference_mask),
+        "canopy_height_agreement": _chm_agreement(srcs, region_src, inp.chm_path, src_crs),
         "calibrated_probability": None,
         "calibrated_probability_note": "Not available: requires calibration on held-out references (spec G6).",
     }

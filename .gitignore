@@ -258,3 +258,7 @@ tests/test_audit_reproduction_and_penalization.py
 artifacts/mrv_private/
 artifacts/mrv_jobs/
 .venv-neurons-bt9/
+
+# Google service-account keys
+gen-lang-client-*.json
+*-service-account*.json

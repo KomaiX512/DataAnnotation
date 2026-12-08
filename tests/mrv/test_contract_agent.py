@@ -475,3 +475,157 @@ def test_service_reads_imagery_only_from_the_frozen_store():
     ctx.load()
     assert ctx.chip_paths and all(p.parent == ctx.private / "chips" for p in ctx.chip_paths.values())
     assert set(ctx.ref_to_sha.values()) <= set(ctx.chip_paths)
+
+
+# ---------------------------------------------------------------- Earth Engine acquisition (fake provider)
+SWISS = "Switzerland/SWISSIMAGE/orthos/10cm"
+CH_AOI = {"type": "Polygon", "coordinates": [[[8.0000, 46.9000], [8.0045, 46.9000], [8.0045, 46.9030], [8.0000, 46.9030], [8.0000, 46.9000]]]}
+
+
+class FakeEE:
+    """Stands in for Earth Engine: SWISSIMAGE over Switzerland only; deterministic textured RGB per cell."""
+
+    def __init__(self, empty=()):
+        self.fetches, self.lookups, self.empty = 0, 0, set(empty)
+
+    def available(self, poly, cands):
+        self.lookups += 1
+        src = [{"id": SWISS, "label": "SWISSIMAGE 10 cm", "country": "Switzerland", "gsd_m": 0.1, "license": "free use with attribution",
+                "attribution": "© swisstopo", "images": 2, "latest": "2021-07-01", "earliest_listed": "2018-06-01"}]
+        return {"sources": src if any(c["id"] == SWISS for c in cands) else [], "ecoregion": "Alps conifer and mixed forests",
+                "biome_id": 4, "biome_name": "Temperate Broadleaf & Mixed Forests"}
+
+    def fetch(self, source, cell):
+        import numpy as np
+        self.fetches += 1
+        if cell.key in self.empty:
+            return np.zeros((2048, 2048, 3), np.uint8), ["2021-07-01"]
+        rng = np.random.default_rng(abs(hash(cell.key)) % 2**32)
+        return rng.integers(0, 255, (2048, 2048, 3), dtype=np.uint8), ["2019-06-01", "2021-07-01"]
+
+
+def test_grid_is_aligned_so_overlapping_areas_reuse_cells():
+    from shapely.geometry import shape
+    from mrv_engine.imagery.acquire import plan_cells
+    from mrv_engine.imagery.sources import CHIP_M
+    crs, a = plan_cells(shape(CH_AOI))
+    shifted = {"type": "Polygon", "coordinates": [[[x + 0.0004, y] for x, y in CH_AOI["coordinates"][0]]]}
+    _, b = plan_cells(shape(shifted))
+    assert crs == "EPSG:32632" and a
+    assert all(abs(c.x0 / CHIP_M - round(c.x0 / CHIP_M)) < 1e-9 and abs(c.y0 / CHIP_M - round(c.y0 / CHIP_M)) < 1e-9 for c, _ in a)
+    assert {c.key for c, _ in a} & {c.key for c, _ in b}, "shifted area should share grid cells"
+
+
+def test_acquirer_caches_skips_empty_cells_and_refuses_unexpected_pixel_ranges(tmp_path):
+    import numpy as np
+    from shapely.geometry import shape
+    from mrv_engine.imagery.acquire import Acquirer, ImageryError, Registry, plan_cells, to_uint8
+    _, cells = plan_cells(shape(CH_AOI))
+    ee = FakeEE(empty={cells[-1][0].key})
+    reg = Registry(tmp_path / "acq/registry.json")
+    acq = Acquirer(ee, tmp_path / "chips", reg)
+    ev = []
+    r1 = acq.acquire(shape(CH_AOI), SWISS, {"biome_id": 4}, lambda k, t, b=None: ev.append(t))
+    assert len(r1["chips"]) == len(cells) - 1 and len(r1["skipped"]) == 1 and r1["reused"] == 0
+    rec = r1["chips"][0][1]
+    assert (tmp_path / "chips" / f"{rec['content_sha256']}.jpg").exists() and rec["width"] == 2048 and rec["source"]["dataset"] == SWISS
+    n = ee.fetches
+    r2 = Acquirer(ee, tmp_path / "chips", Registry(tmp_path / "acq/registry.json")).acquire(shape(CH_AOI), SWISS, {}, lambda *a: None)
+    assert r2["reused"] == len(cells) - 1 and ee.fetches == n + 1  # only the empty cell is asked for again
+    with pytest.raises(ImageryError, match="refusing to rescale"):
+        to_uint8(np.full((4, 4, 3), 4000, np.uint16))
+    with pytest.raises(ImageryError, match="unknown imagery source"):
+        acq.acquire(shape(CH_AOI), "COPERNICUS/S2_SR_HARMONIZED", {}, lambda *a: None)
+
+
+def test_resolution_gate_excludes_coarse_satellite_sources():
+    from mrv_engine.imagery.sources import MAX_SOURCE_GSD_M, SOURCES
+    ids = {s["id"] for s in SOURCES}
+    assert MAX_SOURCE_GSD_M == 0.6 and not any("S2" in i or "nicfi" in i.lower() for i in ids)
+
+
+def test_agent_validates_earth_engine_proposals(tools):
+    from shapely.geometry import shape
+    seen = FakeEE().available(shape(CH_AOI), [{"id": SWISS}])
+    sub = dict(project_name="Emmental woodland", objective="Canopy cover baseline for the woodland.", product="monitor",
+               methodology="none", site_ids=[], declared_functional_group="unknown", rationale="finest source")
+    p, errs = tools.validate_proposal({**sub, "imagery_source": SWISS}, "brief", CH_AOI, seen)
+    assert not errs and p["imagery"]["mode"] == "acquire" and p["aoi"] == CH_AOI and p["imagery"]["ecoregion"]["biome_id"] == 4
+    _, errs = tools.validate_proposal({**sub, "imagery_source": "USDA/NAIP/DOQQ"}, "brief", CH_AOI, seen)
+    assert any("not reported available" in e for e in errs)
+    _, errs = tools.validate_proposal({**sub, "imagery_source": SWISS}, "brief", None, seen)
+    assert any("needs the area the developer drew" in e for e in errs)
+    big = {"type": "Polygon", "coordinates": [[[8.0, 46.9], [8.1, 46.9], [8.1, 46.97], [8.0, 46.97], [8.0, 46.9]]]}
+    _, errs = tools.validate_proposal({**sub, "imagery_source": SWISS}, "brief", big, seen)
+    assert any("limit is" in e for e in errs)
+    some_site = next(iter(tools.sites))
+    _, errs = tools.validate_proposal({**sub, "imagery_source": "catalog", "site_ids": [some_site]}, "brief", CH_AOI, seen)
+    assert any("do not intersect the area the developer drew" in e for e in errs)
+
+
+def _acquire_runner():
+    def runner(**kw):
+        sub = dict(project_name="Emmental woodland", objective="Canopy cover baseline for the woodland.", product="monitor",
+                   methodology="none", imagery_source=SWISS, site_ids=[], declared_functional_group="unknown", rationale="finest")
+        client = ScriptedClient([[fc("check_aerial_imagery")], [fc("submit_contract_proposal", **sub)]])
+        return run_contract_agent(**{**kw, "client_factory": lambda: client})
+    return runner
+
+
+def test_earth_engine_contract_end_to_end(client, monkeypatch, tmp_path):
+    from mrv_engine.imagery.acquire import Registry
+    ee = FakeEE()
+    run = client.appmod.runner
+    monkeypatch.setattr(run, "imagery", ee)
+    monkeypatch.setattr(run.ctx, "acquired_chips_dir", tmp_path / "chips")
+    monkeypatch.setattr(run.ctx, "acquired", Registry(tmp_path / "acq/registry.json"))
+    monkeypatch.setattr(run, "chm_fetcher", lambda rec, cache: {"status": "no_coverage"})
+    run.tools.imagery = lambda poly: __import__("mrv_engine.imagery.acquire", fromlist=["x"]).sources_for(ee, poly)
+    run.agent_runner = _acquire_runner()
+    opts = client.post("/v1/imagery/options", json={"aoi": CH_AOI}, headers=A).json()
+    assert opts["earth_engine"]["sources"][0]["id"] == SWISS and opts["acquisition"]["within_limit"]
+    client.post("/v1/imagery/options", json={"aoi": CH_AOI}, headers=A)
+    assert ee.lookups == 1, "second lookup for the same area must come from the cache"
+
+    _fake_live(client, monkeypatch, lambda req: [_miner(9, [i["chip_ref"] for i in req["images"]], 300, "mA"),
+                                                  _miner(10, [i["chip_ref"] for i in req["images"]], 280, "mA")])
+    r = client.post("/v1/contracts", json={"description": "Woodland near Emmental, Switzerland: canopy cover baseline please.",
+                                           "lat": 46.9015, "lon": 8.00225, "aoi": CH_AOI}, headers=A)
+    jid = r.json()["id"]
+    j = _wait(client, jid, ("awaiting_confirmation", "failed"))
+    assert j["state"] == "awaiting_confirmation", j.get("error")
+    assert j["spec"]["proposal"]["imagery"]["source_id"] == SWISS
+    assert client.post(f"/v1/jobs/{jid}/confirm", json={"subnet_mode": "recorded"}, headers=A).status_code == 409
+    assert client.post(f"/v1/jobs/{jid}/confirm", json={"subnet_mode": "live"}, headers=A).status_code == 200
+    done = _wait(client, jid, ("complete", "failed", "insufficient_evidence"))
+    assert done["state"] == "complete", done["error"]
+    st = {s["key"]: s for s in done["stages"]}
+    assert st["acquisition"]["status"] == "done" and st["acquisition"]["detail"]["chips"] >= 2
+    assert st["validation"]["detail"]["chips_with_reference"] == 0
+    assert "No expert reference" in st["validation"]["detail"]["reference"]
+    g = client.get(f"/v1/jobs/{jid}/chips?sort=fidelity", headers=A).json()
+    assert g["per_page"] == 50 and g["total"] == st["acquisition"]["detail"]["chips"]
+    assert all(i["imagery_source"] == "SWISSIMAGE 10 cm" and i["native_gsd_m"] == 0.1 for i in g["items"])
+    assert all(len(i["versions"]) == 2 for i in g["items"])
+    img = client.get(g["items"][0]["raw_url"].replace("/api/mrv", ""), headers=A)
+    assert img.status_code == 200 and img.headers["content-type"].startswith("image/")
+
+    # a second contract over the same area downloads nothing new
+    n = ee.fetches
+    jid2 = client.post("/v1/contracts", json={"description": "Same woodland again, second baseline for comparison.",
+                                              "lat": 46.9015, "lon": 8.00225, "aoi": CH_AOI}, headers=A).json()["id"]
+    _wait(client, jid2, ("awaiting_confirmation",))
+    client.post(f"/v1/jobs/{jid2}/confirm", json={"subnet_mode": "live"}, headers=A)
+    d2 = _wait(client, jid2, ("complete", "failed", "insufficient_evidence"))
+    assert d2["state"] == "complete" and ee.fetches == n
+    assert {s["key"]: s for s in d2["stages"]}["acquisition"]["detail"]["reused_from_cache"] == st["acquisition"]["detail"]["chips"]
+
+
+def test_agent_can_end_planning_when_no_imagery_exists(client, monkeypatch):
+    def runner(**kw):
+        client_ = ScriptedClient([[fc("report_no_suitable_imagery", explanation="Only Sentinel-2 (10 m) covers this area.")]])
+        return run_contract_agent(**{**kw, "client_factory": lambda: client_})
+    client.appmod.runner.agent_runner = runner
+    jid = client.post("/v1/contracts", json={"description": "Forest restoration in central Borneo, need canopy cover."}, headers=A).json()["id"]
+    j = _wait(client, jid, ("insufficient_evidence", "failed", "awaiting_confirmation"))
+    assert j["state"] == "insufficient_evidence" and "Sentinel-2" in j["error"]

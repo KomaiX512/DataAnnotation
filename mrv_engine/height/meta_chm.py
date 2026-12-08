@@ -134,3 +134,15 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+_INDEX: dict = {}
+
+
+def fetch_chm_window(rec: dict, cache: Path) -> dict:
+    """CHM window for one georeferenced chip (used for chips acquired after the catalog build)."""
+    key = str(cache)
+    if key not in _INDEX:
+        _INDEX[key] = load_tile_index(cache / "tiles.geojson")
+    tree, tiles = _INDEX[key]
+    return fetch_chip(rec["content_sha256"], rec, tree, tiles, cache)

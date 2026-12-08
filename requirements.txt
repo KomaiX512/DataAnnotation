@@ -25,3 +25,4 @@ uvicorn>=0.25
 # It uses cyscale; py-scale-codec (scalecodec) must NOT be installed alongside it.
 async-substrate-interface>=2.2.1,<3
 bittensor==10.5.0
+earthengine-api>=1.7.48  # MRV: Earth Engine imagery acquisition (mrv_engine/imagery)

@@ -34,6 +34,8 @@ from mrv_engine.service.runner import MAX_RELABEL_CHIPS, Context, Runner, valida
 from mrv_engine.service.store import CONTRACT_STAGES, Store
 from mrv_engine.subnet.readiness import Readiness
 from mrv_engine.relabel.variants import VARIANTS
+from mrv_engine.imagery.acquire import MAX_ACQUIRE_CHIPS, ImageryError, plan_cells, sources_for
+from mrv_engine.imagery.sources import CHIP_M, MAX_SOURCE_GSD_M
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("canopy.api")
@@ -178,7 +180,59 @@ class ContractIn(BaseModel):
     lat: Optional[float] = Field(default=None, ge=-90, le=90)
     lon: Optional[float] = Field(default=None, ge=-180, le=180)
     product_preference: Optional[Literal["monitor", "carbon"]] = None
+    aoi: Optional[dict] = None  # GeoJSON Polygon drawn by the developer on the map
     data_permissions: dict = Field(default_factory=lambda: {"allow_training_use": False})
+
+
+class ImageryOptionsIn(BaseModel):
+    aoi: dict
+
+
+_IMG_CACHE: dict = {}
+_IMG_RATE: dict = {}
+IMAGERY_OPTIONS_PER_HOUR = int(os.getenv("MRV_IMAGERY_OPTIONS_PER_HOUR", "120"))
+
+
+@app.post("/v1/imagery/options")
+def imagery_options(body: ImageryOptionsIn, user: User = Depends(current_user)):
+    """What imagery could serve an area: catalog chips and Earth Engine orthophotos fine enough for SN498.
+
+    Called when the developer places or reshapes an area on the map. Earth Engine answers are cached per
+    area for an hour; each user is limited to IMAGERY_OPTIONS_PER_HOUR lookups.
+    """
+    try:
+        poly = validate_aoi(body.aoi)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    key = tuple(round(v, 5) for v in poly.bounds)
+    hit = _IMG_CACHE.get(key)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    now = time.time()
+    hist = [t for t in _IMG_RATE.get(user.uid, []) if now - t < 3600]
+    if len(hist) >= IMAGERY_OPTIONS_PER_HOUR:
+        raise HTTPException(429, "Too many imagery lookups this hour; try again shortly.")
+    _IMG_RATE[user.uid] = hist + [now]
+    from mrv_engine.service.runner import MIN_CHIP_OVERLAP, geodesic_ha
+    cat = [(ref, site) for ref, fp, area, site in ctx.chip_index
+           if fp.intersects(poly) and geodesic_ha(fp.intersection(poly)) / max(area, 1e-9) >= MIN_CHIP_OVERLAP]
+    _, cells = plan_cells(poly)
+    try:
+        ee_res = sources_for(runner.imagery, poly)
+    except ImageryError as exc:
+        ee_res = {"configured": True, "sources": [], "error": str(exc)}
+    except Exception as exc:  # Earth Engine transport errors are reported, not hidden
+        ee_res = {"configured": True, "sources": [], "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+    out = {"aoi_ha": round(geodesic_ha(poly), 2),
+           "catalog": {"chips": len(cat), "sites": sorted({s for _, s in cat})},
+           "earth_engine": ee_res,
+           "acquisition": {"chips_needed": len(cells), "chip_m": CHIP_M, "max_chips": MAX_ACQUIRE_CHIPS,
+                           "within_limit": len(cells) <= MAX_ACQUIRE_CHIPS, "max_source_gsd_m": MAX_SOURCE_GSD_M}}
+    if "error" not in ee_res:
+        if len(_IMG_CACHE) > 500:
+            _IMG_CACHE.clear()
+        _IMG_CACHE[key] = (time.time(), out)
+    return out
 
 
 @app.post("/v1/contracts", status_code=201)
@@ -195,10 +249,15 @@ def submit_contract(body: ContractIn, user: User = Depends(current_user), idempo
         raise HTTPException(429, f"Daily limit of {AGENT_DAILY_LIMIT} agent contracts reached; try tomorrow or draw the area manually.")
     if store.count_jobs_since(None, time.time() - 86400, "agent") >= AGENT_GLOBAL_DAILY_LIMIT:
         raise HTTPException(429, "The platform's daily capacity for agent contracts is used up; try tomorrow or draw the area manually.")
+    if body.aoi is not None:
+        try:
+            validate_aoi(body.aoi)
+        except ValueError as exc:
+            raise HTTPException(422, f"area: {exc}")
     brief = " ".join(body.description.split())
     spec = {"entry": "agent", "brief": brief, "project_name": brief[:60] + ("..." if len(brief) > 60 else ""),
             "objective": brief[:2000], "product": body.product_preference or "monitor", "methodology": "none",
-            "location": {"lat": body.lat, "lon": body.lon} if body.lat is not None else None,
+            "location": ({"lat": body.lat, "lon": body.lon, "aoi": body.aoi} if body.lat is not None or body.aoi else None),
             "product_preference": body.product_preference, "data_permissions": body.data_permissions,
             "submitted_by": {"uid": user.uid, "email": user.email}}
     job, created = store.create_job(user.uid, spec, idempotency_key, state="planning", stages=CONTRACT_STAGES)
@@ -240,9 +299,21 @@ def confirm_contract(job_id: str, body: ConfirmIn, user: User = Depends(current_
     spec, prop = dict(job["spec"]), job["spec"]["proposal"]
     aoi = body.aoi or prop["aoi"]
     try:
-        validate_aoi(aoi)
+        aoi_poly = validate_aoi(aoi)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
+    imagery = prop.get("imagery") or {"mode": "catalog"}
+    if imagery["mode"] == "acquire":
+        if body.subnet_mode != "live":
+            raise HTTPException(409, "Newly acquired imagery has never been labelled; it can only run with live SN498 dispatch.")
+        if body.aoi is not None and body.aoi != prop["aoi"]:
+            _, cells = plan_cells(aoi_poly)
+            if len(cells) > MAX_ACQUIRE_CHIPS:
+                raise HTTPException(422, f"The edited area needs {len(cells)} imagery chips; the limit is {MAX_ACQUIRE_CHIPS}.")
+            avail = sources_for(runner.imagery, aoi_poly)
+            if imagery["source_id"] not in {s["id"] for s in avail.get("sources", [])}:
+                raise HTTPException(422, f"{imagery['label']} does not cover the edited area.")
+    spec["imagery"] = imagery
     group = body.declared_functional_group or (prop["declared_functional_group"] or "unknown")
     spec.update(project_name=body.project_name or prop["project_name"], objective=prop["objective"],
                 product=body.product or prop["product"], methodology=body.methodology or prop["methodology"],
@@ -287,21 +358,40 @@ def _img_url(job_id: str, vid: Optional[str], ref: str, size: int) -> str:
 
 
 @app.get("/v1/jobs/{job_id}/chips")
-def job_chips(job_id: str, page: int = Query(1, ge=1), per_page: int = Query(25), user: User = Depends(current_user)):
+def job_chips(job_id: str, page: int = Query(1, ge=1), per_page: int = Query(50),
+              sort: Literal["order", "fidelity"] = Query("order"), user: User = Depends(current_user)):
+    """Gallery page. sort=fidelity puts the least trustworthy labels first (expert reference IoU where it
+    exists, otherwise agreement with the canopy height model; chips with neither go last)."""
     if per_page not in (25, 50):
         raise HTTPException(422, "per_page must be 25 or 50")
     own_job(job_id, user)
     rows = store.job_chips(job_id)
     total = len(rows)
+    vers_by = {r["chip_ref"]: store.versions(job_id, r["chip_ref"]) for r in rows}
+
+    def fidelity(r) -> dict:
+        acc = next((v for v in vers_by[r["chip_ref"]] if v["id"] == r["accepted_version_id"]), None)
+        conf = ((acc or {}).get("result") or {}).get("confidence") or {}
+        ra, ca = conf.get("reference_agreement") or {}, conf.get("canopy_height_agreement") or {}
+        if ra.get("available"):
+            return {"value": ra["cover_iou"], "basis": "expert_reference"}
+        if ca.get("available") and ca.get("cover_iou") is not None:
+            return {"value": ca["cover_iou"], "basis": "canopy_height_model"}
+        return {"value": None, "basis": None}
+
+    fid = {r["chip_ref"]: fidelity(r) for r in rows}
+    if sort == "fidelity":
+        rows = sorted(rows, key=lambda r: (fid[r["chip_ref"]]["value"] is None, fid[r["chip_ref"]]["value"] or 0))
     rows = rows[(page - 1) * per_page: page * per_page]
     items = []
     for r in rows:
-        vers = store.versions(job_id, r["chip_ref"])
-        sha = r["sha"]
-        g = ctx.georef[sha]
+        vers = vers_by[r["chip_ref"]]
+        g = ctx.georef[r["sha"]]
         items.append({
             "chip_ref": r["chip_ref"], "aoi_fraction": r["aoi_fraction"], "accepted_version_id": r["accepted_version_id"],
-            "centroid_lonlat": g["centroid_lonlat"], "gsd_m": g["gsd_m"], "ecoregion": g.get("biome_name"),
+            "centroid_lonlat": g["centroid_lonlat"], "gsd_m": g["gsd_m"], "native_gsd_m": g.get("native_gsd_m", g["gsd_m"]),
+            "imagery_source": (g.get("source") or {}).get("label") or (g.get("source") or {}).get("dataset"),
+            "ecoregion": g.get("biome_name"), "fidelity": fid[r["chip_ref"]],
             "raw_url": _img_url(job_id, None, r["chip_ref"], 768),
             "versions": [{
                 "id": v["id"], "source": v["source"], "variant": v["variant"], "run_id": v["run_id"], "created_at": v["created_at"],
@@ -310,11 +400,13 @@ def job_chips(job_id: str, page: int = Query(1, ge=1), per_page: int = Query(25)
                 "thumb_url": _img_url(job_id, v["id"], r["chip_ref"], 384),
                 "activity_data": (v["result"] or {}).get("activity_data"),
                 "reference_agreement": ((v["result"] or {}).get("confidence") or {}).get("reference_agreement"),
+                "canopy_height_agreement": ((v["result"] or {}).get("confidence") or {}).get("canopy_height_agreement"),
                 "measurement": {k: (v["result"] or {}).get("measurement", {}).get(k) for k in ("status", "total_agb_t", "individual_tree_pathway", "cluster_pathway")}
                 if v["result"] else None,
             } for v in vers],
         })
-    return {"page": page, "per_page": per_page, "total": total, "pages": (total + per_page - 1) // per_page, "items": items}
+    return {"page": page, "per_page": per_page, "total": total, "pages": max(1, (total + per_page - 1) // per_page),
+            "sort": sort, "items": items}
 
 
 class RelabelIn(BaseModel):
