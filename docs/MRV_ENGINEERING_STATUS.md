@@ -41,6 +41,9 @@ Tests: `.venv-mrv/bin/python -m pytest tests/mrv -q -p no:cacheprovider -c /dev/
   Firebase auth (project `canopymrv`; `mrv.technonucleus.com` is an authorised domain). A supervised reverse
   SSH tunnel publishes it on the VPS loopback only. If the workstation is down, the workspace shows the
   service as unavailable; nothing falls back.
+- Tunnel self-repair (`scripts/mrv_tunnel_loop.sh`): this machine's public IP switches between WAN links, and the VPS
+  then keeps the dead SSH session holding port 8765, so the site returned 504 and every reconnect failed. Before
+  each connect the loop now closes any listener left on that VPS port. Tested by leaving a stale session holding the port.
 - Limits: 30 agent contracts per user per day, 300 across all users (`MRV_AGENT_DAILY_LIMIT`,
   `MRV_AGENT_GLOBAL_DAILY_LIMIT`).
 

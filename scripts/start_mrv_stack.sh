@@ -29,12 +29,6 @@ while true; do
   sleep 5
 done'" </dev/null >/dev/null 2>&1 &
 
-setsid bash -c "exec -a canopy_mrv_tunnel bash -c '
-while true; do
-  echo \"[\$(date -u +%FT%TZ)] opening reverse tunnel $VPS:127.0.0.1:$PORT -> 127.0.0.1:$PORT\" >> logs/mrv_tunnel.log
-  ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
-      -R 127.0.0.1:$PORT:127.0.0.1:$PORT $VPS >> logs/mrv_tunnel.log 2>&1
-  echo \"[\$(date -u +%FT%TZ)] tunnel closed (\$?); reconnecting in 5 s\" >> logs/mrv_tunnel.log
-  sleep 5
-done'" </dev/null >/dev/null 2>&1 &
+setsid bash -c "exec -a canopy_mrv_tunnel bash scripts/mrv_tunnel_loop.sh $VPS $PORT logs/mrv_tunnel.log" \
+  </dev/null >/dev/null 2>&1 &
 echo "MRV service and tunnel started; logs/mrv_service.log, logs/mrv_tunnel.log"
