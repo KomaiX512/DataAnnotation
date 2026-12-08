@@ -9,16 +9,6 @@ from urllib.parse import urlparse
 import template.compat.bittensor_commit_hotkey  # noqa: F401
 
 import bittensor as bt
-_orig_wallet = bt.wallet
-class PasswordWallet(_orig_wallet):
-    @property
-    def coldkey(self):
-        pw = os.getenv("BITTENSOR_WALLET_PASSWORD")
-        return self.get_coldkey(password=pw)
-    def unlock_coldkey(self):
-        pw = os.getenv("BITTENSOR_WALLET_PASSWORD")
-        return self.get_coldkey(password=pw)
-bt.wallet = PasswordWallet
 import numpy as np
 from dotenv import load_dotenv
 

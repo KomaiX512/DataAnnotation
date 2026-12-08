@@ -13,8 +13,8 @@ def main():
     args = parser.parse_args()
     
     target_net = args.chain_endpoint if args.chain_endpoint else args.network
-    st = bt.subtensor(network=target_net)
-    wallet = bt.wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
+    st = bt.Subtensor(network=target_net)
+    wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
     
     print(f"Connecting to network: {args.network}...")
     print(f"Loaded wallet: {wallet}")

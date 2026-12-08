@@ -144,8 +144,8 @@ async def run_4round_audit_async():
     # Miner & Validator Identity (Localnet Wallets)
     miner_uid = 1
     miner_hotkey = "5E7Pvs6aVfq68vAr6wxAs33JMiNY1yGNdBFykL6cZtooq6W2"
-    miner_wallet = bt.wallet(name="locm1", hotkey="locm1hk")
-    val_wallet = bt.wallet(name="locval", hotkey="locvalhk")
+    miner_wallet = bt.Wallet(name="locm1", hotkey="locm1hk")
+    val_wallet = bt.Wallet(name="locval", hotkey="locvalhk")
 
     # Watchdogs with strict_live_llm=True
     val_watchdog = AgenticWatchdog(
@@ -252,12 +252,12 @@ async def run_4round_audit_async():
         return synapse
 
     axon_port = 8191
-    miner_axon = bt.axon(wallet=miner_wallet, port=axon_port, ip="127.0.0.1")
+    miner_axon = bt.Axon(wallet=miner_wallet, port=axon_port, ip="127.0.0.1")
     miner_axon.attach(forward_fn=forward_annotation_hook)
     miner_axon.start()
     print(f"\n[AXON STARTED] Miner Axon live on 127.0.0.1:{axon_port} with hotkey {miner_wallet.hotkey.ss58_address}")
 
-    val_dendrite = bt.dendrite(wallet=val_wallet)
+    val_dendrite = bt.Dendrite(wallet=val_wallet)
     print(f"[DENDRITE READY] Validator Dendrite initialized with hotkey {val_wallet.hotkey.ss58_address}\n")
 
     audit_records = []

@@ -453,11 +453,11 @@ async def test_isolated_localnet_real_axon_handshake(isolated_env):
     wallets_dir = isolated_env["wallets_dir"]
 
     # Generate isolated wallet keypairs
-    miner_w = bt.wallet(name="miner_test", hotkey="miner_test_hk", path=str(wallets_dir))
+    miner_w = bt.Wallet(name="miner_test", hotkey="miner_test_hk", path=str(wallets_dir))
     miner_w.set_coldkey(bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic()), encrypt=False, overwrite=True)
     miner_w.set_hotkey(bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic()), encrypt=False, overwrite=True)
 
-    val_w = bt.wallet(name="val_test", hotkey="val_test_hk", path=str(wallets_dir))
+    val_w = bt.Wallet(name="val_test", hotkey="val_test_hk", path=str(wallets_dir))
     val_w.set_coldkey(bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic()), encrypt=False, overwrite=True)
     val_w.set_hotkey(bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic()), encrypt=False, overwrite=True)
 
@@ -471,7 +471,7 @@ async def test_isolated_localnet_real_axon_handshake(isolated_env):
 
     forward_annotation.__annotations__["synapse"] = AnnotationTask
 
-    axon = bt.axon(wallet=miner_w, ip="127.0.0.1", port=test_port)
+    axon = bt.Axon(wallet=miner_w, ip="127.0.0.1", port=test_port)
     axon.attach(forward_fn=forward_annotation)
     axon.start()
     dendrite = None
@@ -492,7 +492,7 @@ async def test_isolated_localnet_real_axon_handshake(isolated_env):
             raise TimeoutError(f"loopback Axon did not become ready: {last_error}")
 
         await wait_until_ready()
-        dendrite = bt.dendrite(wallet=val_w)
+        dendrite = bt.Dendrite(wallet=val_w)
         synapse = AnnotationTask(
             task_id="network-handshake-task-1",
             challenge_nonce="test-network-nonce",

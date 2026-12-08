@@ -3,12 +3,12 @@ import sys
 import bittensor as bt
 
 def main():
-    st = bt.subtensor(network='ws://127.0.0.1:9944')
+    st = bt.Subtensor(network='ws://127.0.0.1:9944')
     print("Connected to subtensor at ws://127.0.0.1:9944")
 
     # Load owner wallet
     try:
-        owner_wallet = bt.wallet(name='owner', hotkey='ownerhk')
+        owner_wallet = bt.Wallet(name='owner', hotkey='ownerhk')
         keypair = owner_wallet.coldkey
         print(f"Loaded owner wallet: {owner_wallet.coldkeypub.ss58_address}")
     except Exception as e:

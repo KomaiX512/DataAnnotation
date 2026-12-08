@@ -24,7 +24,7 @@ def print_header(title):
 
 def audit_metagraph():
     print_header("1. METAGRAPH ON-CHAIN STATUS (NETUID 498)")
-    sub = bt.subtensor(network="test")
+    sub = bt.Subtensor(network="test")
     mg = sub.metagraph(netuid=498)
     
     print(f"Subnet Netuid: {mg.netuid} | Total Neurons: {mg.n}")

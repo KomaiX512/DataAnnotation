@@ -61,7 +61,7 @@ class BaseMinerNeuron(BaseNeuron):
                 config=self.config() if callable(self.config) else self.config,
             )
         else:
-            self.axon = bt.axon(
+            self.axon = bt.Axon(
                 wallet=self.wallet,
                 config=self.config() if callable(self.config) else self.config,
             )

@@ -17,13 +17,13 @@ def main():
     args = parser.parse_args()
 
     target_net = args.chain_endpoint if args.chain_endpoint else args.network
-    st = bt.subtensor(network=target_net)
+    st = bt.Subtensor(network=target_net)
 
     address = None
     if args.ss58:
         address = args.ss58
     elif args.wallet_name:
-        w = bt.wallet(name=args.wallet_name, hotkey=args.wallet_hotkey or "default")
+        w = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey or "default")
         # Use coldkeypub to avoid password decryption prompts
         address = w.coldkeypub.ss58_address
         print(f"Wallet '{args.wallet_name}' Coldkey SS58: {address}")

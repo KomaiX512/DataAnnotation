@@ -8,7 +8,7 @@ from template.protocol import AnnotationTask, UnlabeledAnnotationImage
 
 
 class HazardAPI(SubnetsAPI):
-    def __init__(self, wallet: "bt.wallet"):
+    def __init__(self, wallet: "bt.Wallet"):
         super().__init__(wallet)
         self.netuid = 33
         self.name = "hazard"

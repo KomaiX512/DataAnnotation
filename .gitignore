@@ -252,3 +252,9 @@ tests/test_audit_reproduction_and_penalization.py
 # Agentic Subnet State and Snapshots
 .agentic_state/
 .agentic_snapshots/
+.venv-mrv/
+
+# Canopy MRV engine: private reference data and customer job state
+artifacts/mrv_private/
+artifacts/mrv_jobs/
+.venv-neurons-bt9/

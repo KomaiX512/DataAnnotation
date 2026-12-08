@@ -282,15 +282,15 @@ async def main():
 
     # 1. Connect to Local Subtensor
     logger.info(f"Connecting to Subtensor at {CHAIN_ENDPOINT}...")
-    st = bt.subtensor(network=CHAIN_ENDPOINT)
+    st = bt.Subtensor(network=CHAIN_ENDPOINT)
     block_start = st.get_current_block()
     logger.info(f"Connected to local subtensor! Current block: #{block_start}")
     mg = st.metagraph(NETUID)
     logger.info(f"Subnet {NETUID} Metagraph n={mg.n.item()}, Hotkeys: {mg.hotkeys}")
 
     # Validator wallet
-    val_wallet = bt.wallet(name="locowner", hotkey="locownerhk")
-    val_dendrite = bt.dendrite(wallet=val_wallet)
+    val_wallet = bt.Wallet(name="locowner", hotkey="locownerhk")
+    val_dendrite = bt.Dendrite(wallet=val_wallet)
     logger.info(f"Validator Dendrite initialized with hotkey: {val_wallet.hotkey.ss58_address} (UID 0)")
 
     # 2. Spawning Initial Miners: Miner 1 and Miner 2 (Miner 3 remains offline until Round 3 mid-round arrival)

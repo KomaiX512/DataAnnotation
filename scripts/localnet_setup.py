@@ -19,7 +19,7 @@ import os
 import sys
 
 import bittensor as bt
-_orig_wallet = bt.wallet
+_orig_wallet = bt.Wallet
 class PasswordWallet(_orig_wallet):
     @property
     def coldkey(self):
@@ -28,7 +28,7 @@ class PasswordWallet(_orig_wallet):
     def unlock_coldkey(self):
         pw = os.getenv("BITTENSOR_WALLET_PASSWORD")
         return self.get_coldkey(password=pw)
-bt.wallet = PasswordWallet
+bt.Wallet = PasswordWallet
 
 
 def parse_args():
@@ -58,7 +58,7 @@ def load_wallet(name, hotkey, path=None):
     kwargs = {"name": name, "hotkey": hotkey}
     if path:
         kwargs["path"] = path
-    return bt.wallet(**kwargs)
+    return bt.Wallet(**kwargs)
 
 
 def print_info(st, wallets):
@@ -141,7 +141,7 @@ def step_register(st, args, netuid=2):
 
 def main():
     args = parse_args()
-    st = bt.subtensor(network=args.chain_endpoint)
+    st = bt.Subtensor(network=args.chain_endpoint)
     print(f"Connected to subtensor at {args.chain_endpoint}")
 
     wallets = {}

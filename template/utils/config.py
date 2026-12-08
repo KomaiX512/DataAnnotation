@@ -952,15 +952,17 @@ def config(cls):
     """
     _load_env_file()
     parser = argparse.ArgumentParser()
-    bt.wallet.add_args(parser)
-    bt.subtensor.add_args(parser)
+    bt.Wallet.add_args(parser)
+    bt.Subtensor.add_args(parser)
     bt.logging.add_args(parser)
-    bt.axon.add_args(parser)
+    bt.Axon.add_args(parser)
     cls.add_args(parser)
     original_argv = sys.argv
     sys.argv = _argv_with_env_defaults(sys.argv)
+    # bittensor >= 10 skips CLI parsing unless this is switched off; neurons are configured by CLI flags.
+    os.environ["BT_NO_PARSE_CLI_ARGS"] = "false"
     try:
-        cfg = bt.config(parser)
+        cfg = bt.Config(parser)
     finally:
         sys.argv = original_argv
     cfg.mock = bool(getattr(cfg, "test_mode", False))

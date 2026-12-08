@@ -1,0 +1,86 @@
+# Canopy MRV project-developer flow: engineering status
+
+Status as of 2026-12-08. "Done" means implemented **and** exercised by an automated test or the headless browser walkthrough.
+
+## Components
+
+| Piece | Where | Status |
+|---|---|---|
+| Chip georeferencing (content match to OAM-TCD) | `mrv_engine/georef/` | Done: 338/338 records, 321 chips, 133 scenes |
+| Independent reference masks | `mrv_engine/reference/` | Done: 321 chips (3 unlabelled in TCD) |
+| Canopy height windows (Meta/WRI CHM) | `mrv_engine/height/` | Done: 321/321 cached |
+| Subnet label-quality calibration | `mrv_engine/evaluate_dataset.py` | Done: held-out IoU 0.695 |
+| Allometry + Monte Carlo measurement | `mrv_engine/science/` | Done: indicative, unvalidated |
+| Customer API (jobs, gallery, relabel, accept, evidence) | `mrv_engine/service/` | Done, local only |
+| Reference-miner relabel (3 variants) | `mrv_engine/relabel/` | Done (GPU) |
+| Evidence packs (Merkle root, supersedes chain, rerun) | `service/evidence.py`, `service/rerun.py` | Done; unsigned, not on-chain |
+| Dashboard: Google sign-in, project wizard, AOI editor, status, results, gallery, compare | `data-annotation-web/src/components/developer/` | Done |
+| Google Maps terrain | `AoiMap.tsx` | Code done; uses the project's Firebase browser key. **Blocked on enabling "Maps JavaScript API" in Google Cloud project `canopymrv`** (Google returns ApiNotActivatedMapError). Until then OpenTopoMap terrain is shown with a visible notice |
+| Contract agent (Gemini, read-only catalog tools, server-validated proposal, live thinking thread) | `mrv_engine/agent/`, `AgentThread.tsx`, `ContractComposer.tsx`, `ProposalReview.tsx` | Done; tested with scripted and real Gemini |
+| Developer confirmation step (edit area/scope before anything runs) | `POST /v1/jobs/{id}/confirm` | Done (compare-and-set; one of 8 racing confirms wins) |
+| R2 staging of contract imagery for miners | `mrv_engine/subnet/staging.py` | Done; verified on the real `subnet` bucket (self-test objects removed) |
+| Live dispatch of contract chips to SN498 miners | `mrv_engine/subnet/dispatch_worker.py`, `live.py`, `readiness.py` | Done on testnet: chips staged in R2, AnnotationTasks signed by the validator hotkey, artifacts checked with the validator's own code, one version per miner, accepted by inter-miner agreement |
+| Frozen chip store (validator exports rewrite `batch_*`) | `mrv_engine/freeze_chips.py` | Done: 321/321 chips, sha256-verified |
+| Deployment to mrv.technonucleus.com | `scripts/start_mrv_stack.sh` | See "Production layout" |
+
+## Running locally
+
+```bash
+scripts/build_mrv_artifacts.sh             # one-off; CHM windows are cached
+scripts/start_mrv_service.sh               # API on 127.0.0.1:8765 (Firebase auth)
+cd ~/data-annotation-web && npm run dev    # dashboard proxies /api/mrv -> :8765
+```
+
+Tests: `.venv-mrv/bin/python -m pytest tests/mrv -q -p no:cacheprovider -c /dev/null` (50 pass, plus 4 S3 tests that run when `MRV_TEST_S3_*` is set; `MRV_LIVE_GEMINI=1` adds a real-Gemini prompt-injection test).
+
+## Production layout
+
+- Website: Next.js on the VPS (`/var/www/canopymrv`, pm2 `canopymrv`, port 3005). `/api/mrv/*` is proxied
+  to `MRV_SERVICE_URL` (default `http://127.0.0.1:8765`).
+- MRV service: runs on the GPU workstation next to the SN498 nodes (`scripts/start_mrv_stack.sh`), with
+  Firebase auth (project `canopymrv`; `mrv.technonucleus.com` is an authorised domain). A supervised reverse
+  SSH tunnel publishes it on the VPS loopback only. If the workstation is down, the workspace shows the
+  service as unavailable; nothing falls back.
+- Limits: 30 agent contracts per user per day, 300 across all users (`MRV_AGENT_DAILY_LIMIT`,
+  `MRV_AGENT_GLOBAL_DAILY_LIMIT`).
+
+## Subnet SDK: bittensor 10.5 (upgraded 2026-12-08)
+
+bittensor 9.12.2 could no longer decode the testnet runtime (NetUid, stake and consensus are now
+newtypes). The neurons now run on bittensor 10.5.0 with async-substrate-interface 2.2 and cyscale.
+bittensor 11.x was not used: it replaces Axon, Dendrite and Synapse, which the SN498 protocol is
+built on. Port changes: lowercase SDK aliases renamed (`bt.Wallet`, `bt.Subtensor`, ...), CLI parsing
+switched on explicitly (`BT_NO_PARSE_CLI_ARGS=false`, off by default in 10.x), and the 9.x
+monkeypatch shim (which swallowed metagraph errors) replaced by a password-wallet subclass only.
+Checked on testnet: miners sync and serve axons, the validator completed a round and exported to R2,
+and the main suite has the same 22 pre-existing failures as before (191 pass). The old environment
+is kept as `.venv-neurons-bt9`.
+
+Live dispatch run (2026-12-08, job via API): 19 chips (18.2 MB) staged and verified in `r2://subnet/contracts/<job>/`,
+3 miners (UIDs 9, 10, 12) returned 3,215 crowns each in 50-64 s, all artifacts passed the validator's
+checks, evidence pack written 172 s after the brief was submitted. All three miners run the same
+SegFormer model, so their agreement is reported as *not* independent corroboration.
+
+## What the miners actually label (visual QA, 2026-12-08)
+
+Contact sheets of 8 chips at IoU quantiles (0 to 1) comparing SN498 labels to the TCD reference showed:
+- Canopy extent is good where trees contrast with the background (IoU 0.64-0.98).
+- Dense, low coastal thicket is missed almost entirely (IoU 0.00 on a coral-rag thicket chip).
+- Large single crowns are labelled `group_of_trees`: `template/miner/backends/segformer.py:209` uses a fixed
+  3500-pixel cutoff, which is 35 m² at 0.10 m GSD and only 9 m² at 0.05 m. Individual-tree counts are therefore unreliable.
+- Closed forest returns a few huge polygons with straight seam cuts, so there is no per-tree delineation.
+
+## Defects found in the existing system (not fixed: they need owner decisions)
+
+1. `FALLBACK_SINGLE_MINER_ENABLED=1` lets single-miner results through consensus. All 338 records are single-miner.
+2. The validator's `_on_run_completion` publishes a random pre-labelled batch as the "current round" (`labeled_images: 27`).
+3. `batch_1` was script-generated but is attributed to miner UID 7.
+4. The miner's Qwen scene analysis silently falls back to a hard-coded default.
+5. Per-object confidence is a constant 0.95.
+6. The dashboard Overview shows hard-coded "live" figures ("1,083 satellite chips … Baikal Basin", "100% Operational Consensus", fallback "63,510 Canopies Mapped"), and `SignInModal` offers demo wallets with invented balances.
+7. The marketing copy says "0.3 m satellite / WorldView-3". The chips are actually ~0.1 m UAV imagery (OpenAerialMap, 2016–2021).
+8. The TCD lat/lon columns are swapped in every record.
+9. The miner fetches `file://` image URLs (`training_engine._fetch_url_bytes`), so any caller can make a miner read its local files.
+10. If an image download fails, the miner returns an empty record, which looks the same as "no trees".
+11. `template/api/dummy.py` imports `bittensor.subnets`, which bittensor 10 removed. Nothing imports it.
+12. There are 22 pre-existing test failures in the main suite (stale box-only fixtures; `.env` leaking into tests).
