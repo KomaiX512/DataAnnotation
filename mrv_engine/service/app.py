@@ -108,7 +108,7 @@ def own_job(job_id: str, user: User) -> dict:
 # ---------------------------------------------------------------- public catalog
 @app.get("/v1/health")
 def health():
-    return {"ok": True, "auth_mode": AUTH_MODE, "chips": len(ctx.ref_to_sha), "sites": ctx.catalog["site_count"],
+    return {"ok": True, "auth_mode": AUTH_MODE, "chips": sum(1 for r in ctx.ref_to_sha if not r.startswith("a_")), "acquired_chips": sum(1 for r in ctx.ref_to_sha if r.startswith("a_")), "sites": ctx.catalog["site_count"],
             "agent": {"configured": bool(os.getenv("GEMINI_API_KEY")), "model": os.getenv("MRV_AGENT_MODEL") or os.getenv("AGENTIC_LLM_MODEL") or "gemini-3.5-flash"}}
 
 

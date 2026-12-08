@@ -209,3 +209,20 @@ def test_shared_shocks_make_chip_totals_correlated(tmp_path):
     # (Not ~1: with few trees the independent per-tree allometric residual, sd 0.69, is large.)
     assert np.corrcoef(a, b)[0, 1] > 0.4
     assert abs(np.corrcoef(a, c)[0, 1]) < 0.15
+
+
+def test_cover_is_clipped_to_the_area_not_dropped_with_the_crown_centre():
+    # Closed canopy: one big canopy polygon spans the chip; the drawn area is its left 40 %. The polygon's
+    # centre lies outside the area, but the canopy inside it must still count (regression: NAIP live run
+    # reported 0 % cover for fully forested edge chips).
+    g = _georef()
+    (lon0, lat1), (lon1, _), _, (_, lat0) = g["corners_lonlat_tl_tr_br_bl"]
+    lx = lon0 + 0.4 * (lon1 - lon0)
+    aoi = [[lon0 - 1e-6, lat0 - 1e-6], [lx, lat0 - 1e-6], [lx, lat1 + 1e-6], [lon0 - 1e-6, lat1 + 1e-6], [lon0 - 1e-6, lat0 - 1e-6]]
+    rec = _record([_square(0, 0, 1000), _square(100, 100, 50)], cls="group_of_trees")
+    out = measure_chip(ChipInputs("x", g, rec, None, aoi_lonlat=aoi), crown_area_log_sd=0.3)
+    a = out["activity_data"]
+    assert a["crown_cover_percent"] == pytest.approx(100.0, abs=0.5)
+    assert a["measured_area_ha"] == pytest.approx(0.4, rel=0.02)
+    assert a["geometry_qc"]["outside_aoi_excluded"] == 1   # the big polygon is not counted as a crown here
+    assert a["crown_clusters"] == 1

@@ -119,7 +119,7 @@ class EarthEngineProvider:
                 q[s["id"]] = ee.Dictionary({"n": ee.Algorithms.If(img.geometry().intersects(g, 1), 1, 0),
                                             "dates": ee.List([img.get("system:time_start")])})
             else:
-                coll = ee.ImageCollection(s["id"]).filterBounds(g)
+                coll = _fine_enough(ee.ImageCollection(s["id"]).filterBounds(g), s["gsd_m"])
                 q[s["id"]] = ee.Dictionary({"n": coll.size(),
                                             "dates": coll.limit(20, "system:time_start", False).aggregate_array("system:time_start")})
         eco = ee.FeatureCollection("RESOLVE/ECOREGIONS/2017").filterBounds(g.centroid(1)).first()
@@ -144,12 +144,19 @@ class EarthEngineProvider:
             img = ee.Image(source["id"])
             dates = ee.List([img.get("system:time_start")])
         else:
-            coll = ee.ImageCollection(source["id"]).filterBounds(rect)
+            coll = _fine_enough(ee.ImageCollection(source["id"]).filterBounds(rect), source["gsd_m"])
+            # one survey: the newest acquisition and anything flown within a year before it (adjacent tiles of
+            # the same campaign). Older, often coarser, campaigns never fill gaps; gaps count as nodata instead.
+            latest = ee.Date(coll.aggregate_max("system:time_start"))
+            coll = coll.filterDate(latest.advance(-1, "year"), latest.advance(1, "day"))
             img = coll.sort("system:time_start").mosaic()   # most recent on top
             dates = coll.aggregate_array("system:time_start")
+        dl = dates.getInfo() if source["kind"] != "image" else None
         req_gsd = max(source["gsd_m"], TARGET_GSD_M)
         px = int(round(CHIP_M / req_gsd))
         scale = CHIP_M / px
+        if dl is not None and not dl:   # no image at the claimed resolution over this cell: all nodata
+            return np.zeros((px, px, 3), np.uint8), []
         img = img.select(source["bands"])
         if source["gsd_m"] < TARGET_GSD_M:
             img = img.resample("bilinear")
@@ -159,8 +166,16 @@ class EarthEngineProvider:
                      "affineTransform": {"scaleX": scale, "shearX": 0, "translateX": cell.x0,
                                          "shearY": 0, "scaleY": -scale, "translateY": cell.y0 + CHIP_M}}})
         arr = np.stack([raw[b] for b in source["bands"]], axis=-1)
-        ds = sorted({time.strftime("%Y-%m-%d", time.gmtime(t / 1000)) for t in dates.getInfo() if t})
+        ds = sorted({time.strftime("%Y-%m-%d", time.gmtime(t / 1000)) for t in (dl if dl is not None else dates.getInfo()) if t})
         return arr, ds
+
+
+def _fine_enough(coll, gsd_m: float):
+    """Keep only images whose own pixel size is at most the source's stated GSD (+10 %). NAIP, for example,
+    mixes 1 m (pre-2016 in most states) and 0.6 m acquisitions in one collection."""
+    import ee
+    coll = coll.map(lambda i: i.set("_gsd", i.select(0).projection().nominalScale()))
+    return coll.filter(ee.Filter.lte("_gsd", gsd_m * 1.1))
 
 
 def provider_from_env() -> Optional[EarthEngineProvider]:

@@ -225,9 +225,11 @@ def measure_chip(inp: ChipInputs, crown_area_log_sd: float, seed: int = 0,
         keep = [i for i, s in enumerate(all_srcs) if aoi_src.contains(s.representative_point())]
         objs = [all_objs[i] for i in keep]; srcs = [all_srcs[i] for i in keep]
         qc["outside_aoi_excluded"] = len(all_objs) - len(objs)
+        cover_srcs = all_srcs   # canopy is clipped to the area, not dropped with the crown's centre
     else:
         region_src = chip_src
         objs = all_objs; srcs = [shp_transform(to_src, o["px"]) for o in objs]
+        cover_srcs = srcs
     ea = [shp_transform(to_ea, s) for s in srcs]
     areas = [g.area for g in ea]
     chip_ea = shp_transform(to_ea, region_src)
@@ -235,14 +237,18 @@ def measure_chip(inp: ChipInputs, crown_area_log_sd: float, seed: int = 0,
         raise ValueError("AOI does not overlap this chip")
     union = unary_union(ea) if ea else None
     overlap_m2 = sum(areas) - (union.area if union else 0.0)
+    # Cover = union of every crown polygon intersected with the measured region. Crowns are counted (and
+    # carry biomass) where their centre lies; cover must not lose the part of a crown inside the area just
+    # because its centre is outside (or gain the part outside).
+    cover_ea = unary_union([shp_transform(to_ea, g) for g in cover_srcs]).intersection(chip_ea) if cover_srcs else None
 
     activity = {
         "measured_area_ha": round(chip_ea.area / 1e4, 4),
         "aoi_clipped": bool(inp.aoi_lonlat),
         "visible_crowns_individual": sum(1 for o in objs if o["cls"] == "ordinary_tree"),
         "crown_clusters": sum(1 for o in objs if o["cls"] != "ordinary_tree"),
-        "crown_cover_union_m2": round(union.area, 1) if union else 0.0,
-        "crown_cover_percent": round(100 * (union.area if union else 0.0) / chip_ea.area, 2),
+        "crown_cover_union_m2": round(cover_ea.area, 1) if cover_ea else 0.0,
+        "crown_cover_percent": round(100 * (cover_ea.area if cover_ea else 0.0) / chip_ea.area, 2),
         "polygon_overlap_m2": round(overlap_m2, 1),
         "stems_per_ha": None,
         "stems_per_ha_note": "Not reported: crowns are not stems and no calibrated stocking model exists yet (spec G2).",
@@ -261,7 +267,7 @@ def measure_chip(inp: ChipInputs, crown_area_log_sd: float, seed: int = 0,
             "aggregation_method": record.get("aggregation_method"),
         },
         "reference_agreement": _reference_agreement(all_objs, georef, inp.reference, inp.reference_mask),
-        "canopy_height_agreement": _chm_agreement(srcs, region_src, inp.chm_path, src_crs),
+        "canopy_height_agreement": _chm_agreement(cover_srcs, region_src, inp.chm_path, src_crs),
         "calibrated_probability": None,
         "calibrated_probability_note": "Not available: requires calibration on held-out references (spec G6).",
     }
