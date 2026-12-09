@@ -11,7 +11,7 @@ echo "=================================================================="
 
 echo ""
 echo "--- RUNNING SUPERVISORS & PROCESSES ---"
-ps aux | grep -E "canopy_supervisor|neurons/miner.py|neurons/validator.py|sync_daemon_15s.sh" | grep -v grep || echo "No nodes currently running."
+ps aux | grep -E "canopy_supervisor|neurons/miner.py|neurons/validator.py|sync_daemon_15s.sh|sync_supervisor.sh" | grep -v grep || echo "No nodes currently running."
 
 echo ""
 echo "--- LISTENING PORTS ---"

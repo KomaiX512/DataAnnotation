@@ -629,3 +629,91 @@ def test_agent_can_end_planning_when_no_imagery_exists(client, monkeypatch):
     jid = client.post("/v1/contracts", json={"description": "Forest restoration in central Borneo, need canopy cover."}, headers=A).json()["id"]
     j = _wait(client, jid, ("insufficient_evidence", "failed", "awaiting_confirmation"))
     assert j["state"] == "insufficient_evidence" and "Sentinel-2" in j["error"]
+
+
+# ---------------------------------------------------------------- forest composition, coverage verdict, deletion
+def test_forest_composition_needs_cited_evidence(tools, site):
+    base = dict(project_name="Tanga baseline", objective="Baseline canopy cover and indicative carbon.", product="carbon",
+                methodology="none", site_ids=[site["site_id"]], rationale="closest labelled site")
+    eco = site["ecoregion"]
+    p, errs = tools.validate_proposal({**base, "declared_functional_group": "mixed", "conifer_share": 0.3,
+                                       "functional_group_basis": "ecoregion", "functional_group_evidence": eco,
+                                       "forest_type": "mixed woodland", "dominant_species": ["Quercus robur", "Pinus sylvestris"]}, BRIEF)
+    assert not errs and p["declared_functional_group"] == "mixed"
+    assert p["forest_composition"] == {"group": "mixed", "conifer_share": 0.3, "basis": "ecoregion", "evidence": eco,
+                                       "forest_type": "mixed woodland", "dominant_species": ["Quercus robur", "Pinus sylvestris"]}
+    # an ecoregion no tool returned is refused, as is a mixed stand without a share and an unquoted brief claim
+    _, errs = tools.validate_proposal({**base, "declared_functional_group": "gymnosperm", "functional_group_basis": "ecoregion",
+                                       "functional_group_evidence": "Made-up taiga"}, BRIEF)
+    assert any("ecoregion a tool returned" in e for e in errs)
+    _, errs = tools.validate_proposal({**base, "declared_functional_group": "mixed", "functional_group_basis": "brief",
+                                       "functional_group_evidence": "mostly broadleaf mangroves"}, BRIEF)
+    assert any("conifer_share between" in e for e in errs)
+    _, errs = tools.validate_proposal({**base, "declared_functional_group": "angiosperm", "functional_group_basis": "brief",
+                                       "functional_group_evidence": "oak forest"}, BRIEF)
+    assert any("quoted verbatim" in e for e in errs)
+    p, errs = tools.validate_proposal({**base, "declared_functional_group": "angiosperm", "functional_group_basis": "brief",
+                                       "functional_group_evidence": "mostly broadleaf mangroves"}, BRIEF)
+    assert not errs and p["forest_composition"]["conifer_share"] == 0.0
+
+
+def test_unavailable_area_is_explained_before_the_agent_runs(client, monkeypatch):
+    class FranceEE(FakeEE):
+        def available(self, poly, cands):
+            return {"sources": [], "ecoregion": "Western European broadleaf forests", "biome_id": 4, "country": "France"}
+    monkeypatch.setattr(client.appmod.runner, "imagery", FranceEE())
+    fr = {"type": "Polygon", "coordinates": [[[0.83, 45.69], [0.835, 45.69], [0.835, 45.693], [0.83, 45.693], [0.83, 45.69]]]}
+    v = client.post("/v1/imagery/options", json={"aoi": fr}, headers=A).json()["verdict"]
+    assert v["usable"] is False and v["checked"] and v["country"] == "France"
+    assert "do not cover France" in v["message"] and "Brandenburg (Germany)" in v["message"] and "IoU 0.00" in v["message"]
+    cov = client.get("/v1/imagery/coverage").json()
+    assert {r["region"] for r in cov["earth_engine_regions"]} >= {"Spain", "contiguous USA", "Brandenburg (Germany)"}
+    assert cov["max_gsd_m"] == 0.6 and cov["catalog"]["sites"] > 0
+
+
+def test_confirmed_tree_type_records_its_provenance(client, site):
+    def runner(**kw):
+        sub = _good_submit(site, declared_functional_group="mixed", conifer_share=0.3, functional_group_basis="ecoregion",
+                           functional_group_evidence=site["ecoregion"])
+        c_ = ScriptedClient([[fc("get_site", site_id=site["site_id"])], [sub]])
+        return run_contract_agent(**{**kw, "client_factory": lambda: c_})
+    client.appmod.runner.agent_runner = runner
+    j1 = client.post("/v1/contracts", json={"description": BRIEF}, headers=A).json()["id"]
+    j2 = client.post("/v1/contracts", json={"description": BRIEF}, headers=A).json()["id"]
+    _wait(client, j1, ("awaiting_confirmation",)), _wait(client, j2, ("awaiting_confirmation",))
+    s1 = client.post(f"/v1/jobs/{j1}/confirm", json={"subnet_mode": "recorded"}, headers=A).json()["spec"]
+    assert s1["declared_functional_group"] == "mixed" and s1["conifer_share"] == 0.3
+    assert s1["functional_group_source"].startswith("agent_inferred_from_ecoregion")
+    r = client.post(f"/v1/jobs/{j2}/confirm", json={"subnet_mode": "recorded", "declared_functional_group": "mixed",
+                                                    "conifer_share": 0.99}, headers=A)
+    assert r.status_code == 422
+    s2 = client.post(f"/v1/jobs/{j2}/confirm", json={"subnet_mode": "recorded", "declared_functional_group": "mixed",
+                                                     "conifer_share": 0.6}, headers=A).json()["spec"]
+    assert s2["conifer_share"] == 0.6 and s2["functional_group_source"] == "customer_declared"
+    for j in (j1, j2):
+        _wait(client, j, ("complete", "failed", "insufficient_evidence"))
+
+
+def test_owner_can_delete_a_project_and_everything_stored_for_it(client, site):
+    client.appmod.runner.agent_runner = _scripted_runner(site)
+    jid = client.post("/v1/contracts", json={"description": BRIEF}, headers=A).json()["id"]
+    _wait(client, jid, ("awaiting_confirmation",))
+    client.post(f"/v1/jobs/{jid}/confirm", json={"subnet_mode": "recorded"}, headers=A)
+    _wait(client, jid, ("complete",))
+    store, jobs_dir = client.appmod.store, client.appmod.ctx.jobs_dir
+    assert (jobs_dir / jid).is_dir() and store.job_chips(jid) and store.events(jid)
+
+    assert client.delete(f"/v1/jobs/{jid}", headers=B).status_code == 404        # other tenants cannot see it
+    assert client.delete("/v1/jobs/..%2F..%2Fetc", headers=A).status_code == 404  # ids are validated
+    store.set_job(jid, state="running")
+    r = client.delete(f"/v1/jobs/{jid}", headers=A)
+    assert r.status_code == 409 and "running" in r.json()["detail"]
+    store.set_job(jid, state="complete")
+
+    assert client.delete(f"/v1/jobs/{jid}", headers=A).json() == {"deleted": jid}
+    assert client.get(f"/v1/jobs/{jid}", headers=A).status_code == 404
+    assert not (jobs_dir / jid).exists() and not store.job_chips(jid) and not store.events(jid) and not store.versions(jid)
+    assert jid not in {j["id"] for j in client.get("/v1/jobs", headers=A).json()["jobs"]}
+    with store.conn() as c:
+        assert c.execute("SELECT 1 FROM audit WHERE action='job.delete' AND target=?", (jid,)).fetchone()
+    assert oct((jobs_dir / "jobs.db").stat().st_mode & 0o777) == "0o600"

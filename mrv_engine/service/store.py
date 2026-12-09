@@ -40,7 +40,10 @@ CREATE INDEX IF NOT EXISTS ix_jobs_tenant ON jobs(tenant, created_at);
 CREATE INDEX IF NOT EXISTS ix_jobs_state ON jobs(state, created_at);
 CREATE INDEX IF NOT EXISTS ix_versions_job ON versions(job_id, chip_ref);
 CREATE INDEX IF NOT EXISTS ix_runs_job ON runs(job_id);
+CREATE INDEX IF NOT EXISTS ix_revisions_job ON revisions(job_id);
 """
+# A project in one of these states has a worker executing it; deleting it then would race the worker.
+BUSY_STATES = ("running", "planning_running")
 
 JOB_STAGES = [
     ("submitted", "Project submitted"),
@@ -89,6 +92,11 @@ class Store:
         self._lock = threading.RLock()
         with self.conn() as c:
             c.executescript(SCHEMA)
+        # Project data is per-tenant and private: only the service account may read the database and job files.
+        for f in (path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")):
+            if f.exists():
+                f.chmod(0o600)
+        path.parent.chmod(0o700)
 
     @contextmanager
     def conn(self) -> Iterator[sqlite3.Connection]:
@@ -96,6 +104,9 @@ class Store:
             c = sqlite3.connect(self.path, timeout=30)
             c.row_factory = sqlite3.Row
             c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")   # durable across process crashes in WAL mode
+            c.execute("PRAGMA secure_delete=ON")     # deleted project rows are overwritten, not left in free pages
+            c.execute("PRAGMA trusted_schema=OFF")
             try:
                 yield c
                 c.commit()
@@ -119,6 +130,23 @@ class Store:
             c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)",
                       (jid, tenant, now, now, idem, json.dumps(spec), state, json.dumps(initial_stages(stages or JOB_STAGES)), None))
             return self._job(c.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()), True
+
+    def delete_job(self, jid: str, tenant: str) -> bool:
+        """Delete a tenant's project and all its rows in one transaction. False if it is executing right now.
+
+        Runs under the store lock, so a worker cannot claim the job between the state check and the delete.
+        """
+        with self.conn() as c:
+            row = c.execute("SELECT state FROM jobs WHERE id=? AND tenant=?", (jid, tenant)).fetchone()
+            if not row:
+                return True
+            busy_run = c.execute("SELECT 1 FROM runs WHERE job_id=? AND state='running' LIMIT 1", (jid,)).fetchone()
+            if row["state"] in BUSY_STATES or busy_run:
+                return False
+            for table in ("events", "versions", "job_chips", "runs", "revisions"):
+                c.execute(f"DELETE FROM {table} WHERE job_id=?", (jid,))
+            c.execute("DELETE FROM jobs WHERE id=? AND tenant=?", (jid, tenant))
+            return True
 
     def find_by_idempotency(self, tenant: str, idem: str) -> Optional[dict]:
         with self.conn() as c:

@@ -12,6 +12,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 import os
+import re
 import secrets
 from pathlib import Path
 
@@ -35,7 +36,7 @@ from mrv_engine.service.store import CONTRACT_STAGES, Store
 from mrv_engine.subnet.readiness import Readiness
 from mrv_engine.relabel.variants import VARIANTS
 from mrv_engine.imagery.acquire import MAX_ACQUIRE_CHIPS, ImageryError, plan_cells, sources_for
-from mrv_engine.imagery.sources import CHIP_M, MAX_SOURCE_GSD_M
+from mrv_engine.imagery.sources import CHIP_M, MAX_SOURCE_GSD_M, REJECTED_SATELLITE, coverage_regions, explain_unavailable
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("canopy.api")
@@ -98,7 +99,12 @@ def current_user(request: Request, authorization: Optional[str] = Header(None)) 
     return User(uid=claims["sub"], email=claims.get("email"), name=claims.get("name"))
 
 
+_JOB_ID = re.compile(r"job_[0-9a-f]{20}")
+
+
 def own_job(job_id: str, user: User) -> dict:
+    if not _JOB_ID.fullmatch(job_id):  # ids are also used as directory names; reject anything else early
+        raise HTTPException(404, "Project not found")
     job = store.get_job(job_id)
     if not job or job["tenant"] != user.uid:  # tenant isolation: other tenants' jobs do not exist
         raise HTTPException(404, "Project not found")
@@ -120,6 +126,16 @@ def subnet_readiness(refresh: bool = False, user: User = Depends(current_user)):
 @app.get("/v1/catalog")
 def catalog():
     return ctx.catalog
+
+
+@app.get("/v1/imagery/coverage")
+def imagery_coverage():
+    """Where SN498 can get imagery fine enough for crown labelling, shown before a developer draws anything."""
+    sites = ctx.catalog["sites"]
+    return {"max_gsd_m": MAX_SOURCE_GSD_M, "earth_engine_regions": coverage_regions(),
+            "catalog": {"sites": len(sites), "labelled_sites": sum(1 for x in sites if x.get("labelled_chips", 0) > 0),
+                        "note": "Drone orthophotos (~0.1 m) with expert reference labels, at fixed sites worldwide"},
+            "rejected": REJECTED_SATELLITE}
 
 
 @app.get("/v1/capabilities")
@@ -223,9 +239,20 @@ def imagery_options(body: ImageryOptionsIn, user: User = Depends(current_user)):
         ee_res = {"configured": True, "sources": [], "error": str(exc)}
     except Exception as exc:  # Earth Engine transport errors are reported, not hidden
         ee_res = {"configured": True, "sources": [], "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+    c = poly.centroid
+    from mrv_engine.agent.contract_agent import _haversine_km
+    dists = sorted((_haversine_km(c.x, c.y, *site["center_lonlat"]), site["site_id"]) for site in ctx.catalog["sites"])
+    nearest = {"site_id": dists[0][1], "distance_km": round(dists[0][0], 1)} if dists else None
+    within = sum(1 for d, _ in dists if d <= 50.0)
+    ee_ok = "error" not in ee_res and ee_res.get("configured", True)
+    usable = bool(ee_res.get("sources")) or len(cat) > 0
+    verdict = {"usable": usable, "checked": ee_ok or usable, "country": ee_res.get("country"),
+               "message": None if usable or not ee_ok else explain_unavailable(
+                   country=ee_res.get("country"), lat=c.y, lon=c.x, nearest_site_km=nearest and nearest["distance_km"],
+                   catalog_sites_within_km=within)}
     out = {"aoi_ha": round(geodesic_ha(poly), 2),
-           "catalog": {"chips": len(cat), "sites": sorted({s for _, s in cat})},
-           "earth_engine": ee_res,
+           "catalog": {"chips": len(cat), "sites": sorted({s for _, s in cat}), "nearest_site": nearest, "sites_within_50km": within},
+           "earth_engine": ee_res, "verdict": verdict,
            "acquisition": {"chips_needed": len(cells), "chip_m": CHIP_M, "max_chips": MAX_ACQUIRE_CHIPS,
                            "within_limit": len(cells) <= MAX_ACQUIRE_CHIPS, "max_source_gsd_m": MAX_SOURCE_GSD_M}}
     if "error" not in ee_res:
@@ -282,8 +309,32 @@ class ConfirmIn(BaseModel):
     project_name: Optional[str] = Field(default=None, min_length=3, max_length=120)
     product: Optional[Literal["monitor", "carbon"]] = None
     methodology: Optional[Literal["none", "accu_plantings_fullcam_2024", "verra_vm0047_v1_1"]] = None
-    declared_functional_group: Optional[Literal["angiosperm", "gymnosperm", "unknown"]] = None
+    declared_functional_group: Optional[Literal["angiosperm", "gymnosperm", "mixed", "unknown"]] = None
+    conifer_share: Optional[float] = Field(default=None, ge=0.05, le=0.95)  # only for "mixed"
     subnet_mode: Literal["recorded", "live"]
+
+
+def _confirmed_composition(prop: dict, body: "ConfirmIn") -> tuple[str, Optional[float], Optional[str]]:
+    """Tree type the developer confirmed: (group, conifer share, source recorded in the evidence)."""
+    comp = prop.get("forest_composition") or {}
+    proposed = prop.get("declared_functional_group") or "unknown"
+    proposed_share = comp.get("conifer_share")
+    group = body.declared_functional_group or proposed
+    if group == "mixed":
+        share = body.conifer_share if body.conifer_share is not None else proposed_share
+        if share is None or not (0.05 <= share <= 0.95):
+            raise HTTPException(422, "A mixed stand needs a conifer share between 5 % and 95 %.")
+    else:
+        share = {"angiosperm": 0.0, "gymnosperm": 1.0}.get(group)
+    if group == "unknown":
+        return group, None, None
+    unchanged = group == proposed and (group != "mixed" or share == proposed_share)
+    basis = comp.get("basis") or ("brief" if prop.get("functional_group_evidence") else None)
+    if unchanged and basis == "ecoregion":
+        source = f"agent_inferred_from_ecoregion({comp.get('evidence')})_confirmed_by_developer"
+    else:
+        source = "customer_declared"
+    return group, round(float(share), 2), source
 
 
 @app.post("/v1/jobs/{job_id}/confirm")
@@ -314,10 +365,11 @@ def confirm_contract(job_id: str, body: ConfirmIn, user: User = Depends(current_
             if imagery["source_id"] not in {s["id"] for s in avail.get("sources", [])}:
                 raise HTTPException(422, f"{imagery['label']} does not cover the edited area.")
     spec["imagery"] = imagery
-    group = body.declared_functional_group or (prop["declared_functional_group"] or "unknown")
+    group, share, group_source = _confirmed_composition(prop, body)
     spec.update(project_name=body.project_name or prop["project_name"], objective=prop["objective"],
                 product=body.product or prop["product"], methodology=body.methodology or prop["methodology"],
-                declared_functional_group=None if group == "unknown" else group, aoi=aoi, subnet_mode=body.subnet_mode,
+                declared_functional_group=None if group == "unknown" else group, conifer_share=share,
+                functional_group_source=group_source, aoi=aoi, subnet_mode=body.subnet_mode,
                 confirmed={"at": time.time(), "aoi_edited": body.aoi is not None and body.aoi != prop["aoi"],
                            "overrides": {k: v for k, v in body.model_dump().items() if v is not None and k not in ("aoi",)}})
     stages = job["stages"]
@@ -328,7 +380,8 @@ def confirm_contract(job_id: str, body: ConfirmIn, user: User = Depends(current_
         raise HTTPException(409, "Project changed state; reload and try again")
     store.add_event(job_id, "user_input", "Developer confirmed the contract",
                     {"aoi_edited": spec["confirmed"]["aoi_edited"], "subnet_mode": body.subnet_mode, "product": spec["product"],
-                     "methodology": spec["methodology"], "declared_functional_group": group})
+                     "methodology": spec["methodology"], "declared_functional_group": group, "conifer_share": share,
+                     "functional_group_source": group_source})
     store.audit(user.uid, "contract.confirm", job_id, {"subnet_mode": body.subnet_mode})
     return _job_view(store.get_job(job_id), detail=True)
 
@@ -340,6 +393,26 @@ def cancel_contract(job_id: str, user: User = Depends(current_user)):
         raise HTTPException(409, f"Only a proposal awaiting confirmation can be cancelled (state: {job['state']})")
     store.add_event(job_id, "user_input", "Developer cancelled the proposal", None)
     return _job_view(store.get_job(job_id))
+
+
+@app.delete("/v1/jobs/{job_id}")
+def delete_job(job_id: str, user: User = Depends(current_user)):
+    """Delete a project and everything stored for it (records, versions, events, evidence packs, renders).
+
+    Only the owner can delete; a project whose pipeline is executing right now is refused (409) so the worker
+    never writes into a deleted project. Imagery chips stay in the shared content-addressed store, which other
+    projects over the same cells reuse. An audit row (no project content) records the deletion.
+    """
+    job = own_job(job_id, user)
+    if not store.delete_job(job_id, user.uid):
+        raise HTTPException(409, f"This project is {job['state'].replace('_', ' ')} right now; wait until the step finishes, then delete it.")
+    import shutil
+    root = ctx.jobs_dir.resolve()
+    d = (ctx.jobs_dir / job_id).resolve()
+    if d.parent == root and d.name == job_id and d.is_dir():
+        shutil.rmtree(d, ignore_errors=True)
+    store.audit(user.uid, "job.delete", job_id, {"state": job["state"], "entry": job["spec"].get("entry", "manual")})
+    return {"deleted": job_id}
 
 
 @app.get("/v1/jobs")

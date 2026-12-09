@@ -44,7 +44,7 @@ from mrv_engine.agent.contract_agent import AgentError, CatalogTools, agent_conf
 from mrv_engine.subnet.live import miner_record, run_dispatch_worker, select_by_agreement  # noqa: E402
 from mrv_engine.subnet.staging import r2_config_from_env, stage_chips  # noqa: E402
 from mrv_engine.imagery.acquire import Acquirer, ImageryError, Registry, provider_from_env, sources_for  # noqa: E402
-from mrv_engine.imagery.sources import SOURCE_BY_ID  # noqa: E402
+from mrv_engine.imagery.sources import CHIP_M, SOURCE_BY_ID  # noqa: E402
 from mrv_engine.height.meta_chm import fetch_chm_window  # noqa: E402
 
 log = logging.getLogger("canopy.runner")
@@ -295,7 +295,12 @@ class Runner:
                   "downloaded_mb": round(res["fetched_bytes"] / 1e6, 2), "with_canopy_height": heights,
                   "license": src["license"], "attribution": src["attribution"]}
         self.store.set_job(jid, stages=_stage(st, "acquisition", "done", detail))
-        _stage(st, "coverage", "done", {"chips": len(res["chips"]), "aoi_ha": round(aoi_ha, 2), "source": src["id"]})
+        # frac is each grid cell's share inside the AOI on the chip grid; cells skipped as no-data or below the
+        # minimum overlap are not counted, so this is the share of the area the measured imagery actually covers.
+        covered_ha = sum(frac for _, _, frac in res["chips"]) * CHIP_M * CHIP_M / 1e4
+        _stage(st, "coverage", "done", {"chips": len(res["chips"]), "aoi_ha": round(aoi_ha, 2), "source": src["id"],
+                                        "imagery_covered_ha": round(covered_ha, 2),
+                                        "imagery_coverage_percent": round(min(100.0, 100 * covered_ha / aoi_ha), 1) if aoi_ha else 0.0})
         self.store.set_job(jid, stages=st)
         self._ev(jid, "stage", f"Imagery ready: {len(res['chips'])} chips ({res['reused']} reused, "
                                f"{res['fetched_bytes'] / 1e6:.1f} MB downloaded)", detail)
@@ -496,7 +501,8 @@ class Runner:
         chm = self.ctx.private / "chm" / f"{sha}.tif"
         inp = ChipInputs(sha, self.ctx.georef[sha], rec, chm if chm.exists() else None,
                          self.ctx.reference.get(sha), self.ctx.private / "tcd_ref/masks" / f"{sha}.png",
-                         declared_group=spec.get("declared_functional_group"),
+                         declared_group=spec.get("declared_functional_group"), conifer_share=spec.get("conifer_share"),
+                         group_source=spec.get("functional_group_source"),
                          aoi_lonlat=spec["aoi"]["coordinates"][0])
         res = measure_chip(inp, self.ctx.crown_area_log_sd, seed=0, shocks=SharedShocks.for_seed(jid), return_draws=True)
         draws = res.pop("_draws_agb_t")

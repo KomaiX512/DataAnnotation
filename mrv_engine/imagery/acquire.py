@@ -124,6 +124,9 @@ class EarthEngineProvider:
                                             "dates": coll.limit(20, "system:time_start", False).aggregate_array("system:time_start")})
         eco = ee.FeatureCollection("RESOLVE/ECOREGIONS/2017").filterBounds(g.centroid(1)).first()
         q["_eco"] = ee.Algorithms.If(eco, ee.Feature(eco).toDictionary(["ECO_NAME", "BIOME_NUM", "BIOME_NAME"]), None)
+        # country of the AOI centre (US State Dept. LSIB boundaries), so "not covered" can name the country
+        ctry = ee.FeatureCollection("USDOS/LSIB_SIMPLE/2017").filterBounds(g.centroid(1)).first()
+        q["_country"] = ee.Algorithms.If(ctry, ee.Feature(ctry).get("country_na"), None)
         res = ee.Dictionary(q).getInfo()
         out = []
         for s in candidates:
@@ -133,7 +136,7 @@ class EarthEngineProvider:
                 out.append({**{k: s[k] for k in ("id", "label", "country", "gsd_m", "license", "attribution")},
                             "images": r["n"], "latest": ds[-1] if ds else None, "earliest_listed": ds[0] if ds else None})
         e = res.get("_eco") or {}
-        return {"sources": out, "ecoregion": e.get("ECO_NAME"),
+        return {"sources": out, "ecoregion": e.get("ECO_NAME"), "country": res.get("_country"),
                 "biome_id": int(e["BIOME_NUM"]) if e.get("BIOME_NUM") is not None else None, "biome_name": e.get("BIOME_NAME")}
 
     def fetch(self, source: dict, cell: Cell) -> tuple[np.ndarray, list[str]]:

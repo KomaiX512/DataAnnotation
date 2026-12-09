@@ -60,7 +60,9 @@ class ChipInputs:
     chm_path: Optional[Path]
     reference: Optional[dict] = None  # TCD stats
     reference_mask: Optional[Path] = None
-    declared_group: Optional[str] = None  # "angiosperm" | "gymnosperm" | None (customer-declared)
+    declared_group: Optional[str] = None  # "angiosperm" | "gymnosperm" | "mixed" | None (biome prior)
+    conifer_share: Optional[float] = None  # share of gymnosperm crowns for a "mixed" stand
+    group_source: Optional[str] = None     # provenance of a declared group; defaults to customer_declared
     aoi_lonlat: Optional[list] = None     # exterior ring [[lon, lat], ...]; crowns outside are excluded
 
 
@@ -309,7 +311,10 @@ def _measure_biomass(inp: ChipInputs, objs, srcs, areas, georef, crown_area_log_
     biome = georef.get("biome_id")
     if inp.declared_group in ("angiosperm", "gymnosperm"):
         p_g = 1.0 if inp.declared_group == "gymnosperm" else 0.0
-        group_source = "customer_declared"
+        group_source = inp.group_source or "customer_declared"
+    elif inp.declared_group == "mixed" and inp.conifer_share is not None and 0.0 <= inp.conifer_share <= 1.0:
+        p_g = float(inp.conifer_share)   # each crown is conifer with this probability in every Monte Carlo draw
+        group_source = f"{inp.group_source or 'customer_declared'} (mixed stand, conifer share {p_g:.2f})"
     else:
         p_g = P_GYMNOSPERM_BY_BIOME.get(biome, P_GYMNOSPERM_UNKNOWN)
         group_source = f"biome_prior(biome_id={biome}) -- ASSUMPTION"

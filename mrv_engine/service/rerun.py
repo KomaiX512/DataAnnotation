@@ -46,7 +46,8 @@ def rerun(job_id: str, revision: int, ctx: Context) -> dict:
             continue
         res = measure_chip(ChipInputs(sha, ctx.georef[sha], json.loads(rec_path.read_text()), chm if chm.exists() else None,
                                       ctx.reference.get(sha), ctx.private / "tcd_ref/masks" / f"{sha}.png",
-                                      declared_group=spec.get("declared_functional_group"),
+                                      declared_group=spec.get("declared_functional_group"), conifer_share=spec.get("conifer_share"),
+                                      group_source=spec.get("functional_group_source"),
                                       aoi_lonlat=spec["aoi"]["coordinates"][0]),
                            ctx.crown_area_log_sd, seed=0, shocks=SharedShocks.for_seed(job_id), return_draws=True)
         res.pop("_draws_agb_t", None)
